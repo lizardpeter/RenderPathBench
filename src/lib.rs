@@ -248,6 +248,36 @@ pub fn marker_bits(frame: u64) -> u32 {
     let id = frame as u32 & 0x00ff_ffff;
     id | ((crc8(id) as u32) << 24)
 }
+// Desktop Duplication can expose an HDR-native resource despite the
+// requested mode. Decode neutral marker refs in the actual pixel encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopPixelFormat { Rgb8, Rgb10Packed, Rgb16Unorm, Rgb16Float }
+fn half_to_f32(bits:u16)->f32{
+    let sign=if bits&0x8000!=0{-1.0}else{1.0};
+    let exponent=((bits>>10)&31) as i32;let mantissa=(bits&1023) as f32;
+    match exponent {0=>sign*mantissa*2.0_f32.powi(-24),
+        31=>if mantissa==0.0{sign*f32::INFINITY}else{f32::NAN},
+        _=>sign*(1.0+mantissa/1024.0)*2.0_f32.powi(exponent-15)}
+}
+impl DesktopPixelFormat{
+    pub fn bytes(self)->usize{match self{Self::Rgb8|Self::Rgb10Packed=>4,Self::Rgb16Unorm|Self::Rgb16Float=>8}}
+    pub fn sample(self,pixel:&[u8])->Option<u8>{
+        if pixel.len()<self.bytes(){return None;}
+        let val=match self{
+            Self::Rgb8=>(f32::from(pixel[0])+f32::from(pixel[1])+f32::from(pixel[2]))/3.0,
+            Self::Rgb10Packed=>{let p=u32::from_le_bytes(pixel[..4].try_into().ok()?);
+                ((p&1023)+((p>>10)&1023)+((p>>20)&1023)) as f32*(255.0/(3.0*1023.0))},
+            Self::Rgb16Unorm=>{let c=|i:usize|u16::from_le_bytes([pixel[i],pixel[i+1]]) as f32;
+                (c(0)+c(2)+c(4))*(255.0/(3.0*65535.0))},
+            Self::Rgb16Float=>{let c=|i:usize|half_to_f32(u16::from_le_bytes([pixel[i],pixel[i+1]]));
+                // FP16 desktop surfaces typically use linear scRGB: scale
+                // rather than clamp each channel at 1.0. References calibrate
+                // the threshold in whichever encoding Windows supplies.
+                (c(0)+c(2)+c(4))*(90.0/3.0)},
+        };
+        val.is_finite().then(||val.clamp(0.0,255.0).round() as u8)
+    }
+}
 /// Decode reference black/white + payload with CRC; ambiguous pixels fail closed.
 pub fn decode_marker(samples: &[u8; MARKER_CELLS]) -> Option<u32> {
     let (dark, light) = (samples[0] as i32, samples[1] as i32);
@@ -397,6 +427,25 @@ mod desktop_marker_tests {
         for id in [0,1,12345,0xff_ffff]{let s=samples(id);assert_eq!(decode_marker(&s),Some(id as u32));}
         let mut s=samples(42);s[7]=if s[7]==16{220}else{16};assert_eq!(decode_marker(&s),None);
         let mut s=samples(8);s[3]=120;assert_eq!(decode_marker(&s),None);
+    }
+    #[test] fn hdr_native_pixel_formats_decode_marker() {
+        let id=123456;
+        let bits=marker_bits(id);
+        for format in [DesktopPixelFormat::Rgb8,DesktopPixelFormat::Rgb10Packed,DesktopPixelFormat::Rgb16Unorm,DesktopPixelFormat::Rgb16Float] {
+            let mut samples=[0u8;MARKER_CELLS];
+            for (i,s) in samples.iter_mut().enumerate() {
+                let bright=i==1||(i>=2&&(bits&(1<<(i-2)))!=0);
+                let pixel=match format{
+                    DesktopPixelFormat::Rgb8=>vec![if bright{210}else{0};4],
+                    DesktopPixelFormat::Rgb10Packed=>{let v=if bright{550u32}else{0};(v|(v<<10)|(v<<20)|(3<<30)).to_le_bytes().to_vec()},
+                    DesktopPixelFormat::Rgb16Unorm=>{let v=if bright{50000u16}else{0};[v,v,v,65535].into_iter().flat_map(u16::to_le_bytes).collect()},
+                    DesktopPixelFormat::Rgb16Float=>{let v=if bright{0x4000u16}else{0};[v,v,v,0x3c00].into_iter().flat_map(u16::to_le_bytes).collect()},
+                };
+                *s=format.sample(&pixel).unwrap();
+            }
+            assert_eq!(decode_marker(&samples),Some(id as u32));
+        }
+        assert!(DesktopPixelFormat::Rgb16Float.sample(&[0,0x7e,0,0,0,0,0,0]).is_none());
     }
     #[test] fn cursor_clips_at_edges_and_strip_has_all_cells(){
         let mut o=Overlay::default();o.update(1,Color::Hdr10,Some((0,0)),1920,1080,true);

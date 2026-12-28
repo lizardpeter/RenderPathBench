@@ -1,13 +1,13 @@
 //! Optional observation of only our frame-ID strip via Desktop Duplication.
 //! Never save desktop images, and sample only while the benchmark is foreground.
 use anyhow::{Context,Result,ensure};
-use renderpathbench::{CapturedFrame,MARKER_CELL,MARKER_CELLS,MARKER_WIDTH,MARKER_HEIGHT,decode_marker};
+use renderpathbench::{CapturedFrame,DesktopPixelFormat,MARKER_CELL,MARKER_CELLS,MARKER_WIDTH,MARKER_HEIGHT,decode_marker};
 use std::{path::Path, sync::{Arc,atomic::{AtomicBool,Ordering},mpsc}, thread, time::Duration};
 use windows::{core::Interface, Win32::{Foundation::{HWND,POINT,HMODULE},
     Graphics::{Direct3D::{D3D_DRIVER_TYPE_UNKNOWN},Direct3D11::*,Dxgi::*,Dxgi::Common::*},
     UI::WindowsAndMessaging::{GetCursorPos,GetForegroundWindow}}};
 
-pub struct CaptureData { frames:Vec<CapturedFrame>, invalid:u64, error:Option<String> }
+pub struct CaptureData { frames:Vec<CapturedFrame>, invalid:u64, error:Option<String>, capture_api:Option<String>, advertised_format:Option<String>, texture_format:Option<String> }
 impl CaptureData {
     pub fn save(&self, out:&Path)->Result<()> {
         if !self.frames.is_empty() {
@@ -16,11 +16,12 @@ impl CaptureData {
         }
         std::fs::write(out.join("desktop-status.json"),serde_json::to_vec_pretty(&serde_json::json!({
             "valid_observations":self.frames.len(),"invalid_markers":self.invalid,"error":self.error,
-            "scope":"desktop duplication BGRA8 tiny marker strip only; no screenshots saved; capture timestamps not panel scanout"
+            "capture_api":self.capture_api,"advertised_format":self.advertised_format,"texture_format":self.texture_format,
+            "scope":"desktop duplication native-format tiny marker strip only; no screenshots saved; capture timestamps not panel scanout"
         }))?)?;
         Ok(())
     }
-    pub fn failed(error:String)->Self{Self{frames:vec![],invalid:0,error:Some(error)}}
+    pub fn failed(error:String)->Self{Self{frames:vec![],invalid:0,error:Some(error),capture_api:None,advertised_format:None,texture_format:None}}
 }
 pub struct Capture { stop:Arc<AtomicBool>, thread:thread::JoinHandle<CaptureData> }
 impl Capture {
@@ -47,7 +48,9 @@ impl Capture {
     }
 }
 struct Observer{
-    _device:ID3D11Device,ctx:ID3D11DeviceContext,dup:IDXGIOutputDuplication,staging:ID3D11Texture2D,
+    device:ID3D11Device,ctx:ID3D11DeviceContext,dup:IDXGIOutputDuplication,
+    staging:Option<(DXGI_FORMAT,DesktopPixelFormat,ID3D11Texture2D)>,
+    capture_api:String,advertised_format:String,
     left:i32,top:i32,width:u32,height:u32,
 }
 impl Observer {
@@ -68,19 +71,26 @@ impl Observer {
         D3D11CreateDevice(&adapter.native,D3D_DRIVER_TYPE_UNKNOWN,HMODULE::default(),D3D11_CREATE_DEVICE_BGRA_SUPPORT,None,D3D11_SDK_VERSION,Some(&mut dev),None,Some(&mut context))?;
         let dev=dev.context("D3D11 capture device")?;
         let ctx=context.context("D3D11 capture context")?;
-        let dup=output.cast::<IDXGIOutput1>()?.DuplicateOutput(&dev).context("Desktop Duplication unavailable")?;
+        // Request native HDR formats first, always include BGRA8. Some
+        // Windows/driver combinations expose a different resource format than
+        // GetDesc advertises; inspect the actual acquired texture each time.
+        let formats=[DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM];
+        let (dup,capture_api)=match output.cast::<IDXGIOutput5>().and_then(|o|o.DuplicateOutput1(&dev,0,&formats)){
+            Ok(d)=>(d,"DuplicateOutput1".to_string()),
+            Err(e)=>{
+                eprintln!("DuplicateOutput1 unavailable ({e}); trying DuplicateOutput");
+                (output.cast::<IDXGIOutput1>()?.DuplicateOutput(&dev).context("Desktop Duplication unavailable")?,"DuplicateOutput".to_string())
+            }
+        };
         let d=dup.GetDesc();
-        ensure!(d.ModeDesc.Format==DXGI_FORMAT_B8G8R8A8_UNORM,"unexpected desktop duplication format");
-        ensure!(d.ModeDesc.Width==width&&d.ModeDesc.Height==height,"duplication dimensions differ");
-        let mut staging=None;
-        dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC{Width:MARKER_WIDTH,Height:MARKER_HEIGHT,
-            MipLevels:1,ArraySize:1,Format:DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Usage:D3D11_USAGE_STAGING,
-            CPUAccessFlags:D3D11_CPU_ACCESS_READ.0 as u32,..Default::default()},None,Some(&mut staging))?;
-        Ok(Self{_device:dev,ctx,dup,staging:staging.context("marker staging")?,left:desc.DesktopCoordinates.left,top:desc.DesktopCoordinates.top,width,height})
+        let advertised_format=format!("{:?}",d.ModeDesc.Format);
+        println!("Desktop capture: {capture_api}, advertised format {advertised_format}");
+        Ok(Self{device:dev,ctx,dup,staging:None,capture_api,advertised_format,
+            left:desc.DesktopCoordinates.left,top:desc.DesktopCoordinates.top,width,height})
     }}
-    fn run(self,hwnd:usize,stop:Arc<AtomicBool>)->CaptureData{
-        let mut data=CaptureData{frames:vec![],invalid:0,error:None};
+    fn run(mut self,hwnd:usize,stop:Arc<AtomicBool>)->CaptureData{
+        let mut data=CaptureData{frames:vec![],invalid:0,error:None,capture_api:Some(self.capture_api.clone()),advertised_format:Some(self.advertised_format.clone()),texture_format:None};
         let hwnd=HWND(hwnd as *mut _);
         let mut last_id=None;
         while !stop.load(Ordering::Acquire){
@@ -91,9 +101,10 @@ impl Observer {
                 Err(e)=>{data.error=Some(format!("{e:#}"));break}
             }
         }
+        data.texture_format=self.staging.as_ref().map(|(f,_,_)|format!("{f:?}"));
         data
     }
-    unsafe fn observe(&self, hwnd:HWND)->Result<Observation>{unsafe{
+    unsafe fn observe(&mut self, hwnd:HWND)->Result<Observation>{unsafe{
         let mut info=DXGI_OUTDUPL_FRAME_INFO::default();let mut resource=None;
         match self.dup.AcquireNextFrame(30,&mut info,&mut resource){
             Ok(())=>{},
@@ -112,18 +123,44 @@ impl Observer {
                 if x>=0&&y>=0&&x<self.width as i32&&y<self.height as i32{Some((x,y,super::win::qpc()))}else{None}
             }else{None};
             let texture:ID3D11Texture2D=resource.context("missing desktop frame")?.cast()?;
-            let region=D3D11_BOX{left:0,top:0,front:0,right:MARKER_WIDTH,bottom:MARKER_HEIGHT,back:1};
-            // Only the 136x6 marker strip crosses to CPU memory.
-            self.ctx.CopySubresourceRegion(&self.staging,0,0,0,0,&texture,0,Some(&region));
-            let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(&self.staging,0,D3D11_MAP_READ,0,Some(&mut mapped))?;
-            let mut samples=[0u8;MARKER_CELLS];
-            for (i,v) in samples.iter_mut().enumerate(){
-                let offset=(MARKER_HEIGHT/2*mapped.RowPitch + (i as u32*MARKER_CELL+MARKER_CELL/2)*4) as usize;
-                let b=(mapped.pData as *const u8).add(offset);
-                *v=((*b as u16+*b.add(1) as u16+*b.add(2) as u16)/3) as u8;
+            let mut desc=D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            ensure!(desc.Width==self.width&&desc.Height==self.height&&desc.SampleDesc.Count==1,
+                "desktop texture dimensions/sample count changed: {}x{} count {}",desc.Width,desc.Height,desc.SampleDesc.Count);
+            if self.staging.as_ref().is_none_or(|(format,_,_)|*format!=desc.Format){
+                let encoding=match desc.Format {
+                    DXGI_FORMAT_B8G8R8A8_UNORM|DXGI_FORMAT_B8G8R8A8_UNORM_SRGB|DXGI_FORMAT_B8G8R8X8_UNORM|DXGI_FORMAT_B8G8R8X8_UNORM_SRGB|DXGI_FORMAT_R8G8B8A8_UNORM|DXGI_FORMAT_R8G8B8A8_UNORM_SRGB=>DesktopPixelFormat::Rgb8,
+                    DXGI_FORMAT_R10G10B10A2_UNORM=>DesktopPixelFormat::Rgb10Packed,
+                    DXGI_FORMAT_R16G16B16A16_UNORM=>DesktopPixelFormat::Rgb16Unorm,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT=>DesktopPixelFormat::Rgb16Float,
+                    other=>anyhow::bail!("unsupported actual desktop texture format {other:?}; advertised {}",self.advertised_format),
+                };
+                let mut staging=None;
+                self.device.CreateTexture2D(&D3D11_TEXTURE2D_DESC{Width:MARKER_WIDTH,Height:MARKER_HEIGHT,
+                    MipLevels:1,ArraySize:1,Format:desc.Format,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                    Usage:D3D11_USAGE_STAGING,CPUAccessFlags:D3D11_CPU_ACCESS_READ.0 as u32,..Default::default()},None,Some(&mut staging))?;
+                println!("Desktop marker actual texture format: {:?}",desc.Format);
+                self.staging=Some((desc.Format,encoding,staging.context("marker staging")?));
             }
-            self.ctx.Unmap(&self.staging,0);
+            let (_,encoding,staging)=self.staging.as_ref().context("capture staging")?;
+            let region=D3D11_BOX{left:0,top:0,front:0,right:MARKER_WIDTH,bottom:MARKER_HEIGHT,back:1};
+            // Only the 136x6 native-format marker strip crosses to CPU memory.
+            self.ctx.CopySubresourceRegion(staging,0,0,0,0,&texture,0,Some(&region));
+            let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(staging,0,D3D11_MAP_READ,0,Some(&mut mapped))?;
+            let samples_result=(||->Result<[u8;MARKER_CELLS]>{
+                let bpp=encoding.bytes();
+                ensure!(!mapped.pData.is_null()&&mapped.RowPitch as usize>=MARKER_WIDTH as usize*bpp,"invalid desktop mapped pitch");
+                let mut samples=[0u8;MARKER_CELLS];
+                for (i,v) in samples.iter_mut().enumerate(){
+                    let offset=(MARKER_HEIGHT/2*mapped.RowPitch) as usize+(i*MARKER_CELL as usize+MARKER_CELL as usize/2)*bpp;
+                    let bytes=std::slice::from_raw_parts((mapped.pData as *const u8).add(offset),bpp);
+                    *v=encoding.sample(bytes).context("invalid marker sample")?;
+                }
+                Ok(samples)
+            })();
+            self.ctx.Unmap(staging,0);
+            let samples=samples_result?;
             let readback=super::win::qpc();
             // Do not retain marker information if focus was lost during readback.
             if GetForegroundWindow()!=hwnd{return Ok(Observation::Skip)}
