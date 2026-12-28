@@ -9,7 +9,7 @@ use std::{fs, path::{Path, PathBuf}};
 use crate::matrix::Matrix;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-pub enum Profile { Queue, Presentation, Quick, Full }
+pub enum Profile { Queue, Presentation, Cursor, Quick, Full }
 #[derive(Args, Debug)]
 pub struct Suite {
     #[arg(long)]
@@ -36,6 +36,9 @@ pub struct Suite {
     /// Add two explicit Vulkan-to-DXGI copy cases (except in queue-only profile).
     #[arg(long)]
     pub include_interop: bool,
+    /// Add independent marker capture to bounded-rate scenarios (may change presentation mode).
+    #[arg(long)]
+    pub pixel_capture: bool,
     /// Print the scenario plan and estimated minimum render time; do not run.
     #[arg(long)]
     pub plan_only: bool,
@@ -43,17 +46,26 @@ pub struct Suite {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct Case {
     id: String, color: Color, present: Present, workload: Workload, draw_calls: u32,
-    buffers: u32, slots: u32, cap: u32, dx12_waitable: bool, window: WindowMode, interop: bool,
+    buffers: u32, slots: u32, cap: u32, dx12_waitable: bool, window: WindowMode, interop: bool, cursor_test: bool, pixel_capture: bool,
 }
 fn plan(s: &Suite) -> Vec<Case> {
     let mut cases = Vec::new();
     for &color in &s.colors {
         let c = |name: &str, present, workload, draw_calls, buffers, slots, cap, dx12_waitable, window, interop| Case {
             id: format!("{color:?}-{name}").to_lowercase(), color, present, workload,
-            draw_calls, buffers, slots, cap, dx12_waitable, window, interop
+            draw_calls, buffers, slots, cap, dx12_waitable, window, interop, cursor_test: matches!(s.profile,Profile::Cursor), pixel_capture: cap>0 && window==WindowMode::Borderless && (s.pixel_capture || matches!(s.profile,Profile::Cursor))
         };
         let i=Present::Immediate; let f=Present::Fifo; let b=WindowMode::Borderless;
         let clear=Workload::Clear; let draws=Workload::Draws; let fill=Workload::Fill;
+        if matches!(s.profile,Profile::Cursor) {
+            for n in [1,3] {cases.push(c(&format!("cursor-immediate-{n}"),i,clear,1,3,n,s.display_cap,false,b,false));}
+            cases.push(c("cursor-fifo",f,clear,1,3,1,s.display_cap,false,b,false));
+            cases.push(c("cursor-dxgi-waitable",f,clear,1,3,1,s.display_cap,true,b,false));
+            // A no-capture control exposes capture-induced overhead.
+            let mut control=c("cursor-no-capture-control",i,clear,1,3,1,s.display_cap,false,b,false);
+            control.pixel_capture=false;cases.push(control);
+            continue;
+        }
         if !matches!(s.profile,Profile::Presentation) {
             for n in 1..=3 {
                 cases.push(c(&format!("queue-{n}"),i,clear,1,3,n,0,false,b,false));
@@ -123,6 +135,13 @@ fn aggregate(rows: &[Value]) -> Vec<Value> {
             "etw_gpu_active_mean_p50_ms":mean(&r,"pm_gpu_active_p50_ms"),
             "etw_trigger_display_mean_p50_ms":mean(&r,"pm_trigger_p50_ms"),
             "etw_runs":r.iter().filter(|r|r["pm_rows"].as_u64().is_some()).count(),
+            "desktop_frames":r.iter().filter_map(|r|r["desktop_matched_frames"].as_u64()).sum::<u64>(),
+            "desktop_trigger_timestamp_mean_p50_ms":mean(&r,"desktop_trigger_timestamp_p50_ms"),
+            "desktop_trigger_readback_mean_p50_ms":mean(&r,"desktop_trigger_readback_p50_ms"),
+            "desktop_cursor_age_mean_p50_ms":mean(&r,"desktop_cursor_age_p50_ms"),
+            "desktop_moving_cursor_gap_mean_p95_px":mean(&r,"desktop_moving_cursor_gap_p95_px"),
+            "app_moving_cursor_gap_mean_p95_px":mean(&r,"cursor_moving_present_gap_p95_px"),
+            "desktop_moving_cursor_samples":r.iter().filter_map(|r|r["desktop_moving_cursor_samples"].as_u64()).sum::<u64>(),
             "etw_trigger_samples":r.iter().filter_map(|r|r["pm_trigger_samples"].as_u64()).sum::<u64>(),
             "capture_failures":r.iter().filter(|r|r["capture_error"].as_str().is_some()).count()}))
     }).collect()
@@ -153,6 +172,16 @@ fn report(out:&Path, results:&[Value])->Result<()>{
         }
     }
     csv.flush()?;
+    html.push_str("</tbody></table><h2>Desktop marker and cursor observations</h2><table><thead><tr><th>Case</th><th>API</th><th>Matched desktop frames</th><th>Desktop trigger P50 ms</th><th>Readback trigger P50 ms</th><th>Cursor age P50 ms</th><th>Moving cursor gap P95 px</th><th>App moving gap P95 px</th><th>Moving samples</th></tr></thead><tbody>");
+    for case in results {
+        let id=case["case"]["id"].as_str().unwrap_or("unknown");
+        if let Some(rows)=case["aggregate"].as_array(){for r in rows{
+            if !case["case"]["pixel_capture"].as_bool().unwrap_or(false)&&!case["case"]["cursor_test"].as_bool().unwrap_or(false){continue;}
+            html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(id),esc(r["api"].as_str().unwrap_or("")),r["desktop_frames"],fmt(r,"desktop_trigger_timestamp_mean_p50_ms"),
+                fmt(r,"desktop_trigger_readback_mean_p50_ms"),fmt(r,"desktop_cursor_age_mean_p50_ms"),fmt(r,"desktop_moving_cursor_gap_mean_p95_px"),fmt(r,"app_moving_cursor_gap_mean_p95_px"),r["desktop_moving_cursor_samples"]));
+        }}
+    }
     html.push_str("</tbody></table><p>See per-case and per-run reports for actual formats, presentation modes, dropped events, match coverage and queue depth. Do not generalize to game FPS or panel latency.</p>");
     fs::write(out.join("suite.html"),html)?;
     Ok(())
@@ -182,7 +211,7 @@ pub fn run(s:Suite)->Result<()>{
             window:c.window,width:1280,height:720,buffers:c.buffers,frames_in_flight:c.slots,warmup_seconds:s.warmup_seconds,
             seconds:s.seconds,repeats:s.repeats,include_interop:c.interop,cap:c.cap,workload:c.workload,draw_calls:c.draw_calls,
             seed:12345,adapter:s.adapter.clone(),driver_present_label:s.driver_present_label.clone(),allow_different_buffers:false,
-            dx12_waitable:c.dx12_waitable,allow_capture_failure:true};
+            dx12_waitable:c.dx12_waitable,allow_capture_failure:true,cursor_test:c.cursor_test,pixel_capture:c.pixel_capture};
         let result=match crate::matrix::run(cfg) {
             Ok(())=>{
                 let comparison:Value=serde_json::from_reader(fs::File::open(out.join("comparison.json"))?).context("case report")?;
@@ -204,8 +233,9 @@ pub fn run(s:Suite)->Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn args()->Suite{Suite{out:"unused".into(),profile:Profile::Quick,colors:vec![Color::Hdr10],seconds:10,warmup_seconds:5,repeats:2,display_cap:240,presentmon:None,adapter:None,driver_present_label:"test".into(),include_interop:false,plan_only:true}}
+    fn args()->Suite{Suite{out:"unused".into(),profile:Profile::Quick,colors:vec![Color::Hdr10],seconds:10,warmup_seconds:5,repeats:2,display_cap:240,presentmon:None,adapter:None,driver_present_label:"test".into(),include_interop:false,pixel_capture:false,plan_only:true}}
     #[test] fn focused_profiles_have_three_cases(){let mut s=args();s.profile=Profile::Queue;assert!(plan(&s).iter().all(|c|c.cap==0));assert_eq!(plan(&s).len(),3);s.profile=Profile::Presentation;assert!(plan(&s).iter().all(|c|c.cap==240));assert_eq!(plan(&s).len(),3);}
+    #[test] fn cursor_plan_uses_capture_controls(){let mut s=args();s.profile=Profile::Cursor;let p=plan(&s);assert_eq!(p.len(),5);assert!(p.iter().all(|c|c.cursor_test&&c.cap>0));assert_eq!(p.iter().filter(|c|c.pixel_capture).count(),4);}
     #[test] fn quick_covers_depth_workload_and_presentation(){let p=plan(&args());assert_eq!(p.len(),8);assert!((1..=3).all(|n|p.iter().any(|c|c.slots==n&&c.cap==0&&c.workload==Workload::Clear)));assert!(p.iter().any(|c|c.workload==Workload::Fill));assert!(p.iter().any(|c|c.workload==Workload::Draws));assert!(p.iter().any(|c|c.dx12_waitable&&c.cap==240));}
     #[test] fn full_plan_unique_and_valid(){let mut s=args();s.profile=Profile::Full;s.colors=vec![Color::Sdr,Color::Hdr10,Color::Scrgb,Color::Hdr10];s.include_interop=true;let p=plan(&s);let ids=p.iter().map(|c|&c.id).collect::<std::collections::BTreeSet<_>>();assert_eq!(p.len(),ids.len());assert!(p.iter().all(|c|c.slots<=c.buffers));assert!(p.iter().any(|c|c.color==Color::Scrgb&&c.interop));}
     #[test] fn aggregation_distinguishes_missing_etw(){let p=aggregate(&[json!({"api":"dx12","fps":100.,"pm_rows":100,"pm_trigger_samples":3}),json!({"api":"dx12","fps":200.,"capture_error":"loss"})]);assert_eq!(p[0]["fps_mean"],150.);assert_eq!(p[0]["etw_runs"],1);assert_eq!(p[0]["capture_failures"],1);assert!(p[0]["etw_display_mean_p50_ms"].is_null());}

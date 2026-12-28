@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use renderpathbench::{Actual, Frame, Metadata, Stats, qpc_ms};
+use renderpathbench::{Actual, CapturedFrame, Frame, Metadata, Stats, qpc_ms};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,6 +31,89 @@ struct PresentSummary {
     present_to_render_complete_reported_ms: Option<Stats>,
     trigger_to_reported_display_estimate_ms: Option<Stats>,
 }
+#[derive(Debug,Serialize)]
+struct CursorSummary {
+    samples: usize, moving_samples: usize,
+    sample_to_present_return_ms: Option<Stats>,
+    position_gap_at_present_return_px: Option<Stats>,
+    moving_position_gap_at_present_return_px: Option<Stats>,
+}
+#[derive(Debug,Serialize)]
+struct DesktopSummary {
+    status: serde_json::Value,
+    matched_frames: usize,
+    trigger_samples: usize,
+    cursor_samples: usize,
+    moving_cursor_samples: usize,
+    present_to_desktop_timestamp_ms: Option<Stats>,
+    present_to_observed_pixels_ms: Option<Stats>,
+    trigger_to_desktop_timestamp_ms: Option<Stats>,
+    trigger_to_observed_pixels_ms: Option<Stats>,
+    cursor_sample_to_desktop_timestamp_ms: Option<Stats>,
+    cursor_sample_to_observed_pixels_ms: Option<Stats>,
+    cursor_gap_at_capture_px: Option<Stats>,
+    moving_cursor_gap_at_capture_px: Option<Stats>,
+    observer_pointer_sample_after_desktop_ms: Option<Stats>,
+}
+fn distance(a:(i32,i32),b:(i32,i32))->f64{
+    (f64::from(a.0)-f64::from(b.0)).hypot(f64::from(a.1)-f64::from(b.1))
+}
+fn cursor_summary(frames:&[Frame],freq:i64)->CursorSummary{
+    let(mut ages,mut gaps,mut moving)=(vec![],vec![],vec![]);
+    let mut previous=None;
+    for f in frames{
+        let (Some(x),Some(y),Some(q),Some(ax),Some(ay),Some(aq))=(f.cursor_x,f.cursor_y,f.cursor_sample_qpc,f.os_cursor_after_x,f.os_cursor_after_y,f.os_cursor_after_qpc) else {continue};
+        if !(q<=f.latch_qpc&&f.present_end_qpc<=aq){continue;}
+        let g=distance((x,y),(ax,ay));ages.push(qpc_ms(f.present_end_qpc-q,freq));gaps.push(g);
+        if previous.is_some_and(|p|p!=(x,y)){moving.push(g);}
+        previous=Some((x,y));
+    }
+    CursorSummary{samples:gaps.len(),moving_samples:moving.len(),sample_to_present_return_ms:Stats::of(&ages),
+        position_gap_at_present_return_px:Stats::of(&gaps),moving_position_gap_at_present_return_px:Stats::of(&moving)}
+}
+fn desktop_summary(run:&Path,frames:&[Frame],meta:&Metadata)->Result<Option<DesktopSummary>>{
+    let status_file=run.join("desktop-status.json");
+    if !status_file.exists(){return Ok(None);}
+    let status:serde_json::Value=serde_json::from_reader(fs::File::open(status_file)?)?;
+    let p=run.join("desktop-observations.csv");
+    let observations:Vec<CapturedFrame>=if p.exists(){csv::Reader::from_path(p)?.deserialize().collect::<Result<_,_>>()?}else{vec![]};
+    let freq=meta.qpc_frequency;
+    let frame_map:BTreeMap<_,_>=frames.iter().map(|f|(f.frame_id,f)).collect();
+    let(mut display,mut observed,mut trigger_display,mut trigger_observed,mut cursor_display,mut cursor_observed,mut gap,mut moving_gap,mut pointer_late)=
+        (vec![],vec![],vec![],vec![],vec![],vec![],vec![],vec![],vec![]);
+    let(mut matched,mut prior_pointer)=(BTreeSet::new(),None);
+    let mut triggers=BTreeSet::new();
+    // Failure can leave a useful diagnostic log, but only return latency
+    // distributions for a healthy capture, never a partially failed observer.
+    if status["error"].is_null(){
+        for obs in observations {
+            let Some(f)=frame_map.get(&u64::from(obs.frame_id)) else{continue};
+            if obs.desktop_present_qpc<f.present_start_qpc || obs.acquire_qpc<obs.desktop_present_qpc
+                || obs.readback_qpc<obs.acquire_qpc || !matched.insert(f.frame_id){continue;}
+            display.push(qpc_ms(obs.desktop_present_qpc-f.present_start_qpc,freq));
+            observed.push(qpc_ms(obs.readback_qpc-f.present_start_qpc,freq));
+            if f.trigger_id!=0&&f.trigger_qpc>=meta.recorded_start_qpc&&triggers.insert(f.trigger_id){
+                trigger_display.push(qpc_ms(obs.desktop_present_qpc-f.trigger_qpc,freq));
+                trigger_observed.push(qpc_ms(obs.readback_qpc-f.trigger_qpc,freq));
+            }
+            if let (Some(x),Some(y),Some(q))=(f.cursor_x,f.cursor_y,f.cursor_sample_qpc){
+                cursor_display.push(qpc_ms(obs.desktop_present_qpc-q,freq));cursor_observed.push(qpc_ms(obs.readback_qpc-q,freq));
+                if let (Some(ox),Some(oy),Some(oq))=(obs.os_cursor_x,obs.os_cursor_y,obs.os_cursor_qpc){
+                    if oq>=obs.desktop_present_qpc&&oq<=obs.readback_qpc{
+                        let g=distance((x,y),(ox,oy));gap.push(g);pointer_late.push(qpc_ms(oq-obs.desktop_present_qpc,freq));
+                        if prior_pointer.is_some_and(|p|p!=(ox,oy)){moving_gap.push(g);}
+                        prior_pointer=Some((ox,oy));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(DesktopSummary{status,matched_frames:matched.len(),trigger_samples:triggers.len(),cursor_samples:gap.len(),moving_cursor_samples:moving_gap.len(),
+        present_to_desktop_timestamp_ms:Stats::of(&display),present_to_observed_pixels_ms:Stats::of(&observed),
+        trigger_to_desktop_timestamp_ms:Stats::of(&trigger_display),trigger_to_observed_pixels_ms:Stats::of(&trigger_observed),
+        cursor_sample_to_desktop_timestamp_ms:Stats::of(&cursor_display),cursor_sample_to_observed_pixels_ms:Stats::of(&cursor_observed),
+        cursor_gap_at_capture_px:Stats::of(&gap),moving_cursor_gap_at_capture_px:Stats::of(&moving_gap),observer_pointer_sample_after_desktop_ms:Stats::of(&pointer_late)}))
+}
 #[derive(Debug, Serialize)]
 struct Summary {
     actual: Actual,
@@ -50,6 +133,8 @@ struct Summary {
     trigger_to_present_call_ms: Option<Stats>,
     trigger_count: usize,
     presentmon: Option<PresentSummary>,
+    cursor: Option<CursorSummary>,
+    desktop: Option<DesktopSummary>,
     warning: String,
 }
 fn get<'a>(h: &csv::StringRecord, row: &'a csv::StringRecord, n: &str) -> Option<&'a str> {
@@ -297,6 +382,8 @@ pub fn analyze(run: &Path, pm: Option<&Path>) -> Result<()> {
     let phase = |pick: fn(&Frame) -> Option<i64>| -> Option<Stats> {
         Stats::of(&f.iter().filter_map(pick).filter(|&v| v >= 0).map(|v| qpc_ms(v, freq)).collect::<Vec<_>>())
     };
+    let cursor = meta.config.cursor_test.then(||cursor_summary(&f,freq));
+    let desktop = desktop_summary(run,&f,&meta)?;
     let result=Summary{actual:meta.actual,frames:f.len(),seconds:elapsed,fps:(f.len()-1) as f64/elapsed,
         frame_time_ms:Stats::of(&intervals),present_call_ms:Stats::of(&calls),
         slot_wait_and_latch_ms:Stats::of(&f.iter().map(|x|qpc_ms(x.latch_qpc-x.frame_start_qpc,freq)).collect::<Vec<_>>()),
@@ -307,8 +394,8 @@ pub fn analyze(run: &Path, pm: Option<&Path>) -> Result<()> {
         latch_to_submit_ms:Stats::of(&f.iter().map(|x|qpc_ms(x.submit_qpc-x.latch_qpc,freq)).collect::<Vec<_>>()),
         submit_to_present_call_ms:Stats::of(&f.iter().map(|x|qpc_ms(x.present_start_qpc-x.submit_qpc,freq)).collect::<Vec<_>>()),
         trigger_to_latch_ms:Stats::of(&latch),
-        trigger_to_present_call_ms:Stats::of(&submit),trigger_count:events.len(),presentmon,
-        warning:"Software timestamps only. Event is app-message injection, not a physical mouse click. PresentMon association is conservative and approximate; no physical scanout/pixel measurement. Inspect match coverage and actual present modes.".into()};
+        trigger_to_present_call_ms:Stats::of(&submit),trigger_count:events.len(),presentmon,cursor,desktop,
+        warning:"Software timestamps only. Event is app-message injection, not a physical mouse click. PresentMon association is conservative and approximate; desktop observation is separate and optional; no physical monitor scanout or pixel-response measurement. Inspect match coverage, capture status and actual present modes.".into()};
     let json = serde_json::to_string_pretty(&result)?;
     fs::write(run.join("summary.json"), &json).context("write summary")?;
     println!("{json}");
@@ -339,6 +426,7 @@ mod tests {
             image_acquire_ticks: None,
             dxgi_waitable_ticks: None,
             dxgi_index_lookup_ticks: None,
+            cursor_x:None,cursor_y:None,cursor_sample_qpc:None,os_cursor_after_x:None,os_cursor_after_y:None,os_cursor_after_qpc:None,
         }
     }
     fn p(t: i64) -> PresentRow {

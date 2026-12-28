@@ -397,7 +397,7 @@ impl Backend for Interop {
         );
         Ok(timing)
     }
-    fn draw_present(&mut self, frame: u64, color: [f32; 4]) -> Result<Times> {
+    fn draw_present(&mut self, frame: u64, color: [f32; 4], overlay: Option<&renderpathbench::Overlay>) -> Result<Times> {
         unsafe {
             let count = self.slots.len();
             let s = &mut self.slots[frame as usize % count];
@@ -471,6 +471,7 @@ impl Backend for Interop {
                     d.cmd_draw(cmd, 3, 1, 0, 0)
                 }
             }
+            if let Some(o)=overlay { super::vulkan::draw_overlay(d,cmd,o); }
             d.cmd_end_rendering(cmd);
             let release = vk::ImageMemoryBarrier::default()
                 .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)

@@ -1,3 +1,4 @@
+mod desktop;
 mod dx12;
 mod interop;
 mod vulkan;
@@ -17,7 +18,7 @@ pub trait Backend {
     fn actual(&self) -> &Actual;
     /// Wait for a reusable frame slot before late sampling the input.
     fn prepare(&mut self, frame: u64) -> Result<PrepareTimes>;
-    fn draw_present(&mut self, frame: u64, color: [f32; 4]) -> Result<Times>;
+    fn draw_present(&mut self, frame: u64, color: [f32; 4], overlay: Option<&renderpathbench::Overlay>) -> Result<Times>;
     fn finish(&mut self) -> Result<()>;
 }
 pub fn adapters() -> Result<()> {
@@ -58,6 +59,20 @@ pub fn run(config: Config) -> Result<()> {
     let freq = win::frequency()?;
     let stop = Arc::new(AtomicBool::new(false));
     let mut frames = Vec::with_capacity((config.seconds as usize * 5000).min(3_000_000));
+    let mut capture = None;
+    let mut capture_failure = None;
+    if config.pixel_capture {
+        if actual.adapter_luid != actual.output_adapter_luid {
+            capture_failure = Some("capture requires matching render/output adapter".to_string());
+        } else {
+            match desktop::Capture::start(actual.output_adapter_luid.clone(),actual.output.clone(),window.hwnd,window.width,window.height) {
+                Ok(c)=>capture=Some(c),
+                Err(e)=>{eprintln!("Desktop observation unavailable: {e:#}");capture_failure=Some(format!("{e:#}"));}
+            }
+        }
+    }
+    if config.cursor_test {println!("Move the mouse inside the benchmark window; green crosshair is the game cursor. Native Windows arrow is unchanged.");}
+    let mut overlay=renderpathbench::Overlay::default();
     let warm_start = win::qpc();
     let warm_end = warm_start + freq * i64::from(config.warmup_seconds);
     let mut next_deadline = warm_start;
@@ -116,9 +131,15 @@ pub fn run(config: Config) -> Result<()> {
                 break;
             }
             let (trigger, trigger_qpc, recv) = win::trigger();
+            let cursor=if config.cursor_test {window.cursor_sample()}else{None};
             let latch = win::qpc();
             let (marker_code, rgba) = marker(config.color, trigger, frame_id);
-            let t = backend.draw_present(frame_id, rgba)?;
+            let overlay_ref=if config.cursor_test || capture.is_some() {
+                overlay.update(frame_id,config.color,cursor.map(|c|(c.0,c.1)),window.width,window.height,capture.is_some());
+                Some(&overlay)
+            }else{None};
+            let t = backend.draw_present(frame_id, rgba, overlay_ref)?;
+            let cursor_after=if config.cursor_test {window.cursor_sample()}else{None};
             if recorded_start.is_some() {
                 ensure!(
                     frames.len() < frames.capacity(),
@@ -139,6 +160,8 @@ pub fn run(config: Config) -> Result<()> {
                     image_acquire_ticks: prepare.image_acquire_ticks,
                     dxgi_waitable_ticks: prepare.dxgi_waitable_ticks,
                     dxgi_index_lookup_ticks: t.dxgi_index_lookup_ticks,
+                    cursor_x: cursor.map(|c|c.0),cursor_y:cursor.map(|c|c.1),cursor_sample_qpc:cursor.map(|c|c.2),
+                    os_cursor_after_x:cursor_after.map(|c|c.0),os_cursor_after_y:cursor_after.map(|c|c.1),os_cursor_after_qpc:cursor_after.map(|c|c.2),
                 });
             }
             frame_id += 1;
@@ -156,6 +179,11 @@ pub fn run(config: Config) -> Result<()> {
     if let Err(e) = backend.finish() {
         end_reason = format!("device finish failed: {e:#}")
     }
+    if let Some(c)=capture {
+        // A short observation tail follows the measured render interval.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        c.finish().save(&config.out)?;
+    } else if let Some(e)=capture_failure {desktop::CaptureData::failed(e).save(&config.out)?;}
     // Flush only after measurement, not one filesystem write per frame.
     persist(
         &config.out,

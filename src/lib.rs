@@ -94,6 +94,14 @@ pub struct Config {
     /// D3D12-only experiment: waitable DXGI swapchain, max frame latency matches frames-in-flight.
     #[arg(long)]
     pub waitable: bool,
+    /// Render a green game cursor at the sampled OS cursor; keep the native arrow visible.
+    #[arg(long)]
+    #[serde(default)]
+    pub cursor_test: bool,
+    /// Encode a frame ID and observe only its small desktop-duplication strip.
+    #[arg(long)]
+    #[serde(default)]
+    pub pixel_capture: bool,
     /// Save only non-overlapping run directory; existing data is not overwritten.
     #[arg(long)]
     pub out: PathBuf,
@@ -124,6 +132,8 @@ impl Config {
             !self.waitable || self.api != Api::Vulkan,
             "waitable is a DXGI-only experiment"
         );
+        anyhow::ensure!(!self.pixel_capture || (self.window == WindowMode::Borderless && self.cap > 0 && self.cap <= 1000),
+            "pixel capture requires borderless and a 1..1000 FPS cap; use a separate uncaptured control");
         if let Some(a) = &self.adapter {
             anyhow::ensure!(
                 a.len() == 16 && a.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -188,6 +198,18 @@ pub struct Frame {
     pub dxgi_waitable_ticks: Option<i64>,
     #[serde(default)]
     pub dxgi_index_lookup_ticks: Option<i64>,
+    #[serde(default)]
+    pub cursor_x: Option<i32>,
+    #[serde(default)]
+    pub cursor_y: Option<i32>,
+    #[serde(default)]
+    pub cursor_sample_qpc: Option<i64>,
+    #[serde(default)]
+    pub os_cursor_after_x: Option<i32>,
+    #[serde(default)]
+    pub os_cursor_after_y: Option<i32>,
+    #[serde(default)]
+    pub os_cursor_after_qpc: Option<i64>,
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PrepareTimes {
@@ -203,6 +225,81 @@ pub struct Times {
     pub dxgi_index_lookup_ticks: Option<i64>,
 }
 
+pub const MARKER_CELL: u32 = 4;
+pub const MARKER_CELLS: usize = 34;
+pub const MARKER_WIDTH: u32 = MARKER_CELL * MARKER_CELLS as u32;
+pub const MARKER_HEIGHT: u32 = 6;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelRect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+#[derive(Default)]
+pub struct Overlay {
+    pub dark: Vec<PixelRect>, pub light: Vec<PixelRect>, pub crosshair: Vec<PixelRect>,
+    pub dark_color: [f32; 4], pub light_color: [f32; 4], pub cursor_color: [f32; 4],
+}
+fn crc8(id: u32) -> u8 {
+    let mut crc = 0u8;
+    for byte in id.to_le_bytes().into_iter().take(3) {
+        crc ^= byte;
+        for _ in 0..8 { crc = if crc & 0x80 != 0 { (crc << 1) ^ 0x07 } else {crc << 1}; }
+    }
+    crc
+}
+pub fn marker_bits(frame: u64) -> u32 {
+    let id = frame as u32 & 0x00ff_ffff;
+    id | ((crc8(id) as u32) << 24)
+}
+/// Decode reference black/white + payload with CRC; ambiguous pixels fail closed.
+pub fn decode_marker(samples: &[u8; MARKER_CELLS]) -> Option<u32> {
+    let (dark, light) = (samples[0] as i32, samples[1] as i32);
+    let span = light - dark;
+    if span < 25 { return None; }
+    let mut bits = 0u32;
+    for (i, &sample) in samples[2..].iter().enumerate() {
+        let value = sample as i32 - dark;
+        if value * 3 <= span { continue; }
+        if value * 3 >= span * 2 { bits |= 1<<i; } else { return None; }
+    }
+    let id=bits & 0x00ff_ffff;
+    if crc8(id)==(bits>>24) as u8 {Some(id)} else {None}
+}
+fn rect(x0:i32,y0:i32,x1:i32,y1:i32,w:u32,h:u32)->Option<PixelRect>{
+    let r=PixelRect{left:x0.clamp(0,w as i32),top:y0.clamp(0,h as i32),
+        right:x1.clamp(0,w as i32),bottom:y1.clamp(0,h as i32)};
+    (r.right>r.left && r.bottom>r.top).then_some(r)
+}
+impl Overlay {
+    pub fn update(&mut self, frame:u64, format:Color, cursor:Option<(i32,i32)>, w:u32,h:u32, capture:bool) {
+        self.dark.clear(); self.light.clear(); self.crosshair.clear();
+        let bright=match format {Color::Sdr=>0.85,Color::Hdr10=>pq(160.0),Color::Scrgb=>2.0};
+        self.dark_color=[0.,0.,0.,1.]; self.light_color=[bright,bright,bright,1.];
+        self.cursor_color=[0.02,bright,0.02,1.];
+        if let Some((x,y))=cursor {
+            for (a,b,c,d) in [(x-14,y-1,x-4,y+2),(x+5,y-1,x+15,y+2),(x-1,y-14,x+2,y-4),(x-1,y+5,x+2,y+15)] {
+                if let Some(r)=rect(a,b,c,d,w,h){self.crosshair.push(r);}
+            }
+        }
+        if capture && w>=MARKER_WIDTH && h>=MARKER_HEIGHT {
+            let bits=marker_bits(frame);
+            for i in 0..MARKER_CELLS {
+                let light=i==1 || (i>=2 && bits & (1<<(i-2)) !=0);
+                let r=PixelRect{left:(i as u32*MARKER_CELL) as i32,top:0,right:((i as u32+1)*MARKER_CELL) as i32,bottom:MARKER_HEIGHT as i32};
+                if light{self.light.push(r)}else{self.dark.push(r)}
+            }
+        }
+    }
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct CapturedFrame {
+    pub frame_id: u32,
+    pub desktop_present_qpc: i64,
+    pub acquire_qpc: i64,
+    pub readback_qpc: i64,
+    pub accumulated_frames: u32,
+    pub pointer_update_qpc: i64,
+    pub os_cursor_x: Option<i32>,
+    pub os_cursor_y: Option<i32>,
+    pub os_cursor_qpc: Option<i64>,
+}
 /// ST-2084 encoding from luminance in cd/m². No OS/display response is inferred.
 pub fn pq(nits: f32) -> f32 {
     const M1: f32 = 2610.0 / 16384.0;
@@ -286,5 +383,25 @@ mod tests {
     #[test]
     fn timestamp_units() {
         assert_eq!(qpc_ms(10000, 10_000_000), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod desktop_marker_tests {
+    use super::*;
+    fn samples(id:u64)->[u8;MARKER_CELLS]{
+        let mut s=[16;MARKER_CELLS];s[1]=220;
+        let bits=marker_bits(id);for i in 0..32{if bits&(1<<i)!=0{s[i+2]=220;}}s
+    }
+    #[test] fn coded_marker_roundtrips_and_rejects_corruption(){
+        for id in [0,1,12345,0xff_ffff]{let s=samples(id);assert_eq!(decode_marker(&s),Some(id as u32));}
+        let mut s=samples(42);s[7]=if s[7]==16{220}else{16};assert_eq!(decode_marker(&s),None);
+        let mut s=samples(8);s[3]=120;assert_eq!(decode_marker(&s),None);
+    }
+    #[test] fn cursor_clips_at_edges_and_strip_has_all_cells(){
+        let mut o=Overlay::default();o.update(1,Color::Hdr10,Some((0,0)),1920,1080,true);
+        assert_eq!(o.light.len()+o.dark.len(),MARKER_CELLS);
+        assert!(o.crosshair.iter().all(|r|r.left>=0&&r.top>=0&&r.right<=1920&&r.bottom<=1080));
+        o.update(2,Color::Sdr,None,1920,1080,false);assert!(o.crosshair.is_empty()&&o.light.is_empty()&&o.dark.is_empty());
     }
 }

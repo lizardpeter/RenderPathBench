@@ -301,7 +301,7 @@ impl Backend for Dx12 {
         }
         Ok(renderpathbench::PrepareTimes { gpu_fence_wait_ticks: Some(fence), image_acquire_ticks: None, dxgi_waitable_ticks: waitable })
     }
-    fn draw_present(&mut self, frame: u64, color: [f32; 4]) -> Result<Times> {
+    fn draw_present(&mut self, frame: u64, color: [f32; 4], overlay: Option<&renderpathbench::Overlay>) -> Result<Times> {
         unsafe {
             let lookup_start = win::qpc();
             let i = self.chain.GetCurrentBackBufferIndex() as usize;
@@ -328,6 +328,18 @@ impl Backend for Dx12 {
                     .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 for _ in 0..self.draw_calls {
                     slot.list.DrawInstanced(3, 1, 0, 0)
+                }
+            }
+            if let Some(o)=overlay {
+                // Render the diagnostic cursor first and the capture strip last.
+                for (group,rgba) in [(&o.crosshair,&o.cursor_color),(&o.dark,&o.dark_color),(&o.light,&o.light_color)] {
+                    if !group.is_empty() {
+                        let mut rects=[RECT::default();renderpathbench::MARKER_CELLS];
+                        for (r,src) in rects.iter_mut().zip(group) {
+                            *r=RECT{left:src.left,top:src.top,right:src.right,bottom:src.bottom};
+                        }
+                        slot.list.ClearRenderTargetView(self.rtvs[i],rgba,Some(&rects[..group.len()]));
+                    }
                 }
             }
             transition(

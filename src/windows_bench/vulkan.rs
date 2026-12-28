@@ -359,7 +359,7 @@ impl Backend for Vulkan {
             Ok(renderpathbench::PrepareTimes {gpu_fence_wait_ticks: Some(after_fence - before_fence), image_acquire_ticks: Some(acquire), dxgi_waitable_ticks: None})
         }
     }
-    fn draw_present(&mut self, _frame: u64, color: [f32; 4]) -> Result<Times> {
+    fn draw_present(&mut self, _frame: u64, color: [f32; 4], overlay: Option<&renderpathbench::Overlay>) -> Result<Times> {
         unsafe {
             let (s, i) = self.acquired.take().context("Vulkan image not acquired")?;
             let slot = &self.slots[s];
@@ -434,6 +434,7 @@ impl Backend for Vulkan {
                     d.cmd_draw(cmd, 3, 1, 0, 0)
                 }
             }
+            if let Some(o)=overlay { super::vulkan::draw_overlay(d,cmd,o); }
             d.cmd_end_rendering(cmd);
             let to_present = vk::ImageMemoryBarrier::default()
                 .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -591,6 +592,23 @@ pub(super) fn make_pipeline(
                 d.destroy_pipeline_layout(layout, None);
                 Err(err.into())
             }
+        }
+    }
+}
+
+
+pub(super) unsafe fn draw_overlay(d:&Device,cmd:vk::CommandBuffer,o:&renderpathbench::Overlay) {
+    unsafe {
+        for (group,rgba) in [(&o.crosshair,&o.cursor_color),(&o.dark,&o.dark_color),(&o.light,&o.light_color)] {
+            if group.is_empty(){continue;}
+            let mut rects=[vk::ClearRect::default();renderpathbench::MARKER_CELLS];
+            for (r,src) in rects.iter_mut().zip(group) {
+                *r=vk::ClearRect::default().rect(vk::Rect2D{offset:vk::Offset2D{x:src.left,y:src.top},
+                    extent:vk::Extent2D{width:(src.right-src.left) as u32,height:(src.bottom-src.top) as u32}}).layer_count(1);
+            }
+            let attach=vk::ClearAttachment::default().aspect_mask(vk::ImageAspectFlags::COLOR)
+                .color_attachment(0).clear_value(vk::ClearValue{color:vk::ClearColorValue{float32:*rgba}});
+            d.cmd_clear_attachments(cmd,&[attach],&rects[..group.len()]);
         }
     }
 }

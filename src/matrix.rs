@@ -65,6 +65,12 @@ pub struct Matrix {
     /// Retain app-side results when ETW fails; explicitly flag missing display metrics.
     #[arg(long)]
     pub allow_capture_failure: bool,
+    /// Display a software game cursor alongside the Windows arrow.
+    #[arg(long)]
+    pub cursor_test: bool,
+    /// Independently decode frame markers in Desktop Duplication.
+    #[arg(long)]
+    pub pixel_capture: bool,
 }
 #[derive(Serialize)]
 struct Row {
@@ -91,6 +97,17 @@ struct Row {
     submit_mean_ms: Option<f64>,
     present_mean_ms: Option<f64>,
     capture_error: Option<String>,
+    cursor_present_gap_p95_px: Option<f64>,
+    cursor_moving_present_gap_p95_px: Option<f64>,
+    desktop_matched_frames: Option<u64>,
+    desktop_trigger_samples: Option<u64>,
+    desktop_trigger_timestamp_p50_ms: Option<f64>,
+    desktop_trigger_readback_p50_ms: Option<f64>,
+    desktop_cursor_age_p50_ms: Option<f64>,
+    desktop_cursor_gap_p95_px: Option<f64>,
+    desktop_moving_cursor_gap_p95_px: Option<f64>,
+    desktop_moving_cursor_samples: Option<u64>,
+    desktop_capture_error: Option<String>,
     pm_display_p50_ms: Option<f64>,
     pm_gpu_active_p50_ms: Option<f64>,
     pm_gpu_active_p95_ms: Option<f64>,
@@ -334,6 +351,8 @@ pub fn run(m: Matrix) -> Result<()> {
                 driver_present_label: m.driver_present_label.clone(),
                 strict_buffers: !m.allow_different_buffers,
                 waitable: m.dx12_waitable && api == Api::Dx12,
+                cursor_test: m.cursor_test,
+                pixel_capture: m.pixel_capture,
                 out: out.clone(),
             };
             cfg.validate()?;
@@ -456,6 +475,17 @@ pub fn run(m: Matrix) -> Result<()> {
                 submit_mean_ms: num(&j, "/submit_to_present_call_ms/mean"),
                 present_mean_ms: num(&j, "/present_call_ms/mean"),
                 capture_error,
+                cursor_present_gap_p95_px:num(&j,"/cursor/position_gap_at_present_return_px/p95"),
+                cursor_moving_present_gap_p95_px:num(&j,"/cursor/moving_position_gap_at_present_return_px/p95"),
+                desktop_matched_frames:j.pointer("/desktop/matched_frames").and_then(Value::as_u64),
+                desktop_trigger_samples:j.pointer("/desktop/trigger_samples").and_then(Value::as_u64),
+                desktop_trigger_timestamp_p50_ms:num(&j,"/desktop/trigger_to_desktop_timestamp_ms/p50"),
+                desktop_trigger_readback_p50_ms:num(&j,"/desktop/trigger_to_observed_pixels_ms/p50"),
+                desktop_cursor_age_p50_ms:num(&j,"/desktop/cursor_sample_to_desktop_timestamp_ms/p50"),
+                desktop_cursor_gap_p95_px:num(&j,"/desktop/cursor_gap_at_capture_px/p95"),
+                desktop_moving_cursor_gap_p95_px:num(&j,"/desktop/moving_cursor_gap_at_capture_px/p95"),
+                desktop_moving_cursor_samples:j.pointer("/desktop/moving_cursor_samples").and_then(Value::as_u64),
+                desktop_capture_error:j.pointer("/desktop/status/error").and_then(Value::as_str).map(str::to_string),
                 pm_display_p50_ms: num(&j, "/presentmon/present_to_reported_display_ms/p50"),
                 pm_gpu_active_p50_ms: num(&j, "/presentmon/gpu_active_reported_ms/p50"),
                 pm_gpu_active_p95_ms: num(&j, "/presentmon/gpu_active_reported_ms/p95"),
@@ -510,7 +540,15 @@ pub fn run(m: Matrix) -> Result<()> {
             fmt_opt(r.waitable_mean_ms),fmt_opt(r.dxgi_index_mean_ms),fmt_opt(r.record_mean_ms),
             fmt_opt(r.submit_mean_ms),fmt_opt(r.present_mean_ms),esc(r.capture_error.as_deref().unwrap_or(if r.pm_rows.is_some() {"captured"} else {"app only"}))));
     }
-    html.push_str("</tbody></table><p>* DXGI index lookup is included in latch-to-submit, not additive. CPU fence/acquire calls measure host-side work and waiting, not GPU execution time.</p><p>Raw frame logs, metadata and PresentMon CSV are retained beside this report. Do not infer a universal API advantage from one machine or presentation configuration.</p>");
+    html.push_str("</tbody></table><h2>Cursor and independent desktop marker observation</h2><table><thead><tr><th>Run</th><th>App cursor gap P95 px</th><th>Moving app gap P95 px</th><th>Desktop frames / triggers</th><th>Trigger → desktop timestamp P50 ms</th><th>Trigger → pixels readback P50 ms</th><th>Cursor age at desktop P50 ms</th><th>Moving cursor gap P95 px</th><th>Moving samples</th><th>Capture error</th></tr></thead><tbody>");
+    for r in &rows{
+        html.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{} / {}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&r.run),fmt_opt(r.cursor_present_gap_p95_px),fmt_opt(r.cursor_moving_present_gap_p95_px),
+            r.desktop_matched_frames.map(|x|x.to_string()).unwrap_or("n/a".into()),r.desktop_trigger_samples.map(|x|x.to_string()).unwrap_or("n/a".into()),
+            fmt_opt(r.desktop_trigger_timestamp_p50_ms),fmt_opt(r.desktop_trigger_readback_p50_ms),fmt_opt(r.desktop_cursor_age_p50_ms),
+            fmt_opt(r.desktop_moving_cursor_gap_p95_px),r.desktop_moving_cursor_samples.map(|x|x.to_string()).unwrap_or("n/a".into()),esc(r.desktop_capture_error.as_deref().unwrap_or(""))));
+    }
+    html.push_str("</tbody></table><p>Desktop Duplication observes a coded marker, not native cursor scanout. The OS cursor position is sampled when the captured frame is received. The readback includes capture overhead; compare the no-capture control.</p><p>* DXGI index lookup is included in latch-to-submit, not additive. CPU fence/acquire calls measure host-side work and waiting, not GPU execution time.</p><p>Raw frame logs, metadata and PresentMon CSV are retained beside this report. Do not infer a universal API advantage from one machine or presentation configuration.</p>");
     fs::write(m.out.join("comparison.html"), html)?;
     println!("Reports: {}", m.out.display());
     Ok(())

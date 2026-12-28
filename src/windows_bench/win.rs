@@ -157,6 +157,16 @@ impl Window {
             })
         }
     }
+    pub fn cursor_sample(&self) -> Option<(i32, i32, i64)> {
+        unsafe {
+            if GetForegroundWindow() != self.hwnd { return None; }
+            let mut p = POINT::default();
+            GetCursorPos(&mut p).ok()?;
+            if !ScreenToClient(self.hwnd, &mut p).as_bool() { return None; }
+            if p.x < 0 || p.y < 0 || p.x >= self.width as i32 || p.y >= self.height as i32 { return None; }
+            Some((p.x, p.y, qpc()))
+        }
+    }
     pub fn verify_foreground(&self) -> Result<()> {
         unsafe {
             ensure!(

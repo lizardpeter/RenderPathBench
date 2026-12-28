@@ -1,0 +1,140 @@
+//! Optional observation of only our frame-ID strip via Desktop Duplication.
+//! Never save desktop images, and sample only while the benchmark is foreground.
+use anyhow::{Context,Result,ensure};
+use renderpathbench::{CapturedFrame,MARKER_CELL,MARKER_CELLS,MARKER_WIDTH,MARKER_HEIGHT,decode_marker};
+use std::{path::Path, sync::{Arc,atomic::{AtomicBool,Ordering},mpsc}, thread, time::Duration};
+use windows::{core::Interface, Win32::{Foundation::{HWND,POINT,HMODULE},
+    Graphics::{Direct3D::{D3D_DRIVER_TYPE_UNKNOWN},Direct3D11::*,Dxgi::*,Dxgi::Common::*},
+    UI::WindowsAndMessaging::{GetCursorPos,GetForegroundWindow}}};
+
+pub struct CaptureData { frames:Vec<CapturedFrame>, invalid:u64, error:Option<String> }
+impl CaptureData {
+    pub fn save(&self, out:&Path)->Result<()> {
+        if !self.frames.is_empty() {
+            let mut w=csv::Writer::from_path(out.join("desktop-observations.csv"))?;
+            for f in &self.frames {w.serialize(f)?;} w.flush()?;
+        }
+        std::fs::write(out.join("desktop-status.json"),serde_json::to_vec_pretty(&serde_json::json!({
+            "valid_observations":self.frames.len(),"invalid_markers":self.invalid,"error":self.error,
+            "scope":"desktop duplication BGRA8 tiny marker strip only; no screenshots saved; capture timestamps not panel scanout"
+        }))?)?;
+        Ok(())
+    }
+    pub fn failed(error:String)->Self{Self{frames:vec![],invalid:0,error:Some(error)}}
+}
+pub struct Capture { stop:Arc<AtomicBool>, thread:thread::JoinHandle<CaptureData> }
+impl Capture {
+    pub fn start(luid:String, display:String, hwnd:HWND, width:u32,height:u32)->Result<Self>{
+        ensure!(width>=MARKER_WIDTH && height>=MARKER_HEIGHT,"output too small for marker strip");
+        let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
+        let hwnd=hwnd.0 as usize;
+        let (ready_tx,ready_rx)=mpsc::sync_channel(1);
+        let thread=thread::Builder::new().name("desktop-observer".into()).spawn(move||{
+            match unsafe{Observer::new(&luid,&display,width,height)} {
+                Ok(observer)=>{let _=ready_tx.send(Ok(())); observer.run(hwnd,signal)}
+                Err(e)=>{let msg=format!("{e:#}");let _=ready_tx.send(Err(msg.clone()));CaptureData::failed(msg)}
+            }
+        })?;
+        match ready_rx.recv_timeout(Duration::from_secs(10)){
+            Ok(Ok(()))=>Ok(Self{stop,thread}),
+            Ok(Err(e))=>{let _=thread.join();anyhow::bail!("{e}")},
+            Err(e)=>{stop.store(true,Ordering::Release);anyhow::bail!("desktop observation startup: {e}")},
+        }
+    }
+    pub fn finish(self)->CaptureData{
+        self.stop.store(true,Ordering::Release);
+        self.thread.join().unwrap_or_else(|_|CaptureData::failed("observer thread panicked".into()))
+    }
+}
+struct Observer{
+    _device:ID3D11Device,ctx:ID3D11DeviceContext,dup:IDXGIOutputDuplication,staging:ID3D11Texture2D,
+    left:i32,top:i32,width:u32,height:u32,
+}
+impl Observer {
+    unsafe fn new(luid:&str,display:&str,width:u32,height:u32)->Result<Self>{unsafe{
+        let adapter=super::win::choose_adapter(Some(luid),luid)?;
+        let mut output=None;
+        for i in 0.. {
+            match adapter.native.EnumOutputs(i){
+                Ok(out)=>{let desc=out.GetDesc()?; let name=String::from_utf16_lossy(&desc.DeviceName).trim_end_matches('\0').to_string();if name==display{output=Some((out,desc));break}}
+                Err(e) if e.code()==DXGI_ERROR_NOT_FOUND=>break,
+                Err(e)=>return Err(e.into())
+            }
+        }
+        let (output,desc)=output.context("desktop output not found")?;
+        ensure!(desc.Rotation==DXGI_MODE_ROTATION_IDENTITY,"rotated outputs not yet supported");
+        ensure!(desc.DesktopCoordinates.right-desc.DesktopCoordinates.left==width as i32 && desc.DesktopCoordinates.bottom-desc.DesktopCoordinates.top==height as i32,"desktop extent differs from benchmark");
+        let mut dev=None;let mut context=None;
+        D3D11CreateDevice(&adapter.native,D3D_DRIVER_TYPE_UNKNOWN,HMODULE::default(),D3D11_CREATE_DEVICE_BGRA_SUPPORT,None,D3D11_SDK_VERSION,Some(&mut dev),None,Some(&mut context))?;
+        let dev=dev.context("D3D11 capture device")?;
+        let ctx=context.context("D3D11 capture context")?;
+        let dup=output.cast::<IDXGIOutput1>()?.DuplicateOutput(&dev).context("Desktop Duplication unavailable")?;
+        let d=dup.GetDesc();
+        ensure!(d.ModeDesc.Format==DXGI_FORMAT_B8G8R8A8_UNORM,"unexpected desktop duplication format");
+        ensure!(d.ModeDesc.Width==width&&d.ModeDesc.Height==height,"duplication dimensions differ");
+        let mut staging=None;
+        dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC{Width:MARKER_WIDTH,Height:MARKER_HEIGHT,
+            MipLevels:1,ArraySize:1,Format:DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Usage:D3D11_USAGE_STAGING,
+            CPUAccessFlags:D3D11_CPU_ACCESS_READ.0 as u32,..Default::default()},None,Some(&mut staging))?;
+        Ok(Self{_device:dev,ctx,dup,staging:staging.context("marker staging")?,left:desc.DesktopCoordinates.left,top:desc.DesktopCoordinates.top,width,height})
+    }}
+    fn run(self,hwnd:usize,stop:Arc<AtomicBool>)->CaptureData{
+        let mut data=CaptureData{frames:vec![],invalid:0,error:None};
+        let hwnd=HWND(hwnd as *mut _);
+        let mut last_id=None;
+        while !stop.load(Ordering::Acquire){
+            match unsafe{self.observe(hwnd)}{
+                Ok(Observation::Valid(f))=>{if last_id!=Some(f.frame_id){last_id=Some(f.frame_id);data.frames.push(f);}},
+                Ok(Observation::Invalid)=>data.invalid+=1,
+                Ok(Observation::Skip)=>{},
+                Err(e)=>{data.error=Some(format!("{e:#}"));break}
+            }
+        }
+        data
+    }
+    unsafe fn observe(&self, hwnd:HWND)->Result<Observation>{unsafe{
+        let mut info=DXGI_OUTDUPL_FRAME_INFO::default();let mut resource=None;
+        match self.dup.AcquireNextFrame(30,&mut info,&mut resource){
+            Ok(())=>{},
+            Err(e) if e.code()==DXGI_ERROR_WAIT_TIMEOUT=>return Ok(Observation::Skip),
+            Err(e)=>return Err(e.into()),
+        }
+        // Always release the acquired frame, even when decoding/map fails.
+        let acquired=super::win::qpc();
+        let result=(||->Result<Observation>{
+            if info.LastPresentTime==0 || info.ProtectedContentMaskedOut.as_bool() || GetForegroundWindow()!=hwnd {
+                return Ok(Observation::Skip);
+            }
+            let mut p=POINT::default();
+            let cursor=if GetCursorPos(&mut p).is_ok() {
+                let (x,y)=(p.x-self.left,p.y-self.top);
+                if x>=0&&y>=0&&x<self.width as i32&&y<self.height as i32{Some((x,y,super::win::qpc()))}else{None}
+            }else{None};
+            let texture:ID3D11Texture2D=resource.context("missing desktop frame")?.cast()?;
+            let region=D3D11_BOX{left:0,top:0,front:0,right:MARKER_WIDTH,bottom:MARKER_HEIGHT,back:1};
+            // Only the 136x6 marker strip crosses to CPU memory.
+            self.ctx.CopySubresourceRegion(&self.staging,0,0,0,0,&texture,0,Some(&region));
+            let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&self.staging,0,D3D11_MAP_READ,0,Some(&mut mapped))?;
+            let mut samples=[0u8;MARKER_CELLS];
+            for (i,v) in samples.iter_mut().enumerate(){
+                let offset=(MARKER_HEIGHT/2*mapped.RowPitch + (i as u32*MARKER_CELL+MARKER_CELL/2)*4) as usize;
+                let b=(mapped.pData as *const u8).add(offset);
+                *v=((*b as u16+*b.add(1) as u16+*b.add(2) as u16)/3) as u8;
+            }
+            self.ctx.Unmap(&self.staging,0);
+            let readback=super::win::qpc();
+            // Do not retain marker information if focus was lost during readback.
+            if GetForegroundWindow()!=hwnd{return Ok(Observation::Skip)}
+            let Some(id)=decode_marker(&samples) else{return Ok(Observation::Invalid)};
+            Ok(Observation::Valid(CapturedFrame{frame_id:id,desktop_present_qpc:info.LastPresentTime,
+                acquire_qpc:acquired,readback_qpc:readback,accumulated_frames:info.AccumulatedFrames,
+                pointer_update_qpc:info.LastMouseUpdateTime,
+                os_cursor_x:cursor.map(|c|c.0),os_cursor_y:cursor.map(|c|c.1),os_cursor_qpc:cursor.map(|c|c.2)}))
+        })();
+        let release=self.dup.ReleaseFrame();
+        release?;result
+    }}
+}
+enum Observation{Valid(CapturedFrame),Invalid,Skip}
