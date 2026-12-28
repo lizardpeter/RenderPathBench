@@ -145,7 +145,38 @@ fn clean_capture(child: &mut std::process::Child, exe: &Path, session: &str) {
         .args(["--terminate_existing_session", "--session_name", session])
         .output();
 }
-fn wait_capture_ready(child: &mut std::process::Child, stdout: &Path, stderr: &Path) -> Result<()> {
+// Query the named session directly. PresentMon's redirected output is
+// buffered; waiting for a text line can incorrectly reject a healthy trace.
+#[cfg(windows)]
+fn trace_session_ready(session: &str) -> Result<bool> {
+    use windows::{core::PCWSTR, Win32::{Foundation::{ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND},
+        System::Diagnostics::Etw::{ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_PROPERTIES, EVENT_TRACE_CONTROL_QUERY}}};
+    #[repr(C)]
+    struct QueryBuffer {
+        properties: EVENT_TRACE_PROPERTIES,
+        logger: [u16; 1024],
+        file: [u16; 1024],
+    }
+    let mut data: QueryBuffer = unsafe { std::mem::zeroed() };
+    data.properties.Wnode.BufferSize = std::mem::size_of::<QueryBuffer>() as u32;
+    data.properties.LoggerNameOffset = std::mem::offset_of!(QueryBuffer, logger) as u32;
+    data.properties.LogFileNameOffset = std::mem::offset_of!(QueryBuffer, file) as u32;
+    let name: Vec<_> = session.encode_utf16().chain(std::iter::once(0)).collect();
+    let status = unsafe { ControlTraceW(CONTROLTRACE_HANDLE::default(), PCWSTR(name.as_ptr()),
+        &mut data.properties, EVENT_TRACE_CONTROL_QUERY) };
+    if status == ERROR_WMI_INSTANCE_NOT_FOUND {
+        return Ok(false);
+    }
+    ensure!(status == ERROR_SUCCESS, "ETW session query failed: Win32 error {}", status.0);
+    ensure!(data.properties.EventsLost == 0 && data.properties.LogBuffersLost == 0 &&
+        data.properties.RealTimeBuffersLost == 0, "ETW lost events before renderer startup");
+    Ok(true)
+}
+#[cfg(not(windows))]
+fn trace_session_ready(_session: &str) -> Result<bool> {
+    anyhow::bail!("ETW requires Windows")
+}
+fn wait_capture_ready(child: &mut std::process::Child, stdout: &Path, stderr: &Path, session: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let log = capture_log(stdout, stderr)?;
@@ -153,11 +184,10 @@ fn wait_capture_ready(child: &mut std::process::Child, stdout: &Path, stderr: &P
             anyhow::bail!("PresentMon exited during startup: {status}\n{log}");
         }
         trace_health(&log)?;
-        // The first ETW status line provides confirmation the session is live.
-        if log.contains("Started recording.") || log.contains("[ETW Status]") {
+        if trace_session_ready(session)? {
             return Ok(());
         }
-        ensure!(Instant::now() < deadline, "PresentMon did not confirm trace startup: {log}");
+        ensure!(Instant::now() < deadline, "ETW session did not start: {log}");
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -317,7 +347,7 @@ pub fn run(m: Matrix) -> Result<()> {
                     .stdout(Stdio::from(log))
                     .stderr(Stdio::from(err))
                     .spawn()?;
-                if let Err(e) = wait_capture_ready(&mut child, &pm_log, &pm_err) {
+                if let Err(e) = wait_capture_ready(&mut child, &pm_log, &pm_err, &pm_session) {
                     clean_capture(&mut child, path, &pm_session);
                     return Err(e.context("PresentMon preflight failed before renderer startup"));
                 }
