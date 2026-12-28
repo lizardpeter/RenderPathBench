@@ -10,6 +10,8 @@ The initial implementation contains direct D3D12 and Ash/Vulkan rendering backen
 
 ## Quick start (Windows)
 
+[Download the cross-built Windows x64 executable](prebuilt/renderpathbench.exe) ([build identity and SHA-256](prebuilt/README.md)). No external Rust installation is needed to run the prebuilt executable. A native GPU test remains pending.
+
 Use stable Rust (the manifest requires Rust 1.85 or newer), the Windows MSVC toolchain and the Vulkan driver installed for your GPU.
 
 ```powershell
