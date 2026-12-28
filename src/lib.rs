@@ -8,6 +8,7 @@ use std::path::PathBuf;
 pub enum Api {
     Dx12,
     Vulkan,
+    VulkanDxgiCopy,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,6 +85,9 @@ pub struct Config {
     /// DXGI adapter LUID as 16 lowercase hexadecimal digits (see --list-adapters).
     #[arg(long)]
     pub adapter: Option<String>,
+    /// User-supplied record of a driver presentation setting; never inferred or changed.
+    #[arg(long, default_value = "unrecorded")]
+    pub driver_present_label: String,
     /// Require actual requested number of swapchain images instead of logging an override.
     #[arg(long)]
     pub strict_buffers: bool,
@@ -113,11 +117,11 @@ impl Config {
             "draw_calls outside 1..20000"
         );
         anyhow::ensure!(
-            self.api != Api::Dx12 || self.present != Present::Mailbox,
+            self.api == Api::Vulkan || self.present != Present::Mailbox,
             "DXGI does not expose the same mailbox contract"
         );
         anyhow::ensure!(
-            !self.waitable || self.api == Api::Dx12,
+            !self.waitable || self.api != Api::Vulkan,
             "waitable is a DXGI-only experiment"
         );
         if let Some(a) = &self.adapter {

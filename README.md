@@ -6,7 +6,7 @@ RenderPathBench measures the rendering and presentation paths independently on t
 
 ## Status
 
-The initial implementation contains direct D3D12 and Ash/Vulkan rendering backends, shared presentation/graphics workloads, HDR10/scRGB/SDR format selection, deterministic randomized application-message markers, adapter matching by LUID, a balanced automated A/B runner and CSV/JSON/HTML reporting. Both Windows backends are cross-type-checked; CPU analysis tests can run on Linux. **Actual Windows GPU execution, HDR behavior and latency figures remain to be measured.** No illustrative numbers are presented as results.
+The initial implementation contains direct D3D12 and Ash/Vulkan rendering backends, an experimental explicit Vulkan-to-D3D12-copy-to-DXGI presentation path, shared presentation/graphics workloads, HDR10/scRGB/SDR format selection, deterministic randomized application-message markers, adapter matching by LUID, a balanced automated A/B runner and CSV/JSON/HTML reporting. Both Windows backends are cross-type-checked; CPU analysis tests can run on Linux. **Actual Windows GPU execution, HDR behavior and latency figures remain to be measured.** No illustrative numbers are presented as results.
 
 ## Quick start (Windows)
 
@@ -17,6 +17,8 @@ cargo build --release --locked
 .\target\release\renderpathbench.exe adapters
 .\target\release\renderpathbench.exe matrix --out results\sdr-clear --color sdr --present fifo --workload clear --repeats 3
 ```
+
+To include the third interop path, add `--include-interop --repeats 6` to a matrix command (all six API order permutations). It requires compatible external D3D12 texture and timeline-fence import on the same adapter and refuses unsupported devices. This is an explicit **full-frame GPU copy**, not a claimed zero-copy path.
 
 For ETW display timing, obtain the official [PresentMon console executable](https://github.com/GameTechDev/PresentMon/releases) and give its local path:
 
@@ -50,7 +52,7 @@ Both renderers use the matching exact swapchain image format, identical shader s
 
 For D3D12, `--waitable` is a separate DXGI-only experiment; it sets maximum frame latency to the requested frame permits and waits on the native frame-latency object before latching. Do not mix this with the default matched test. For Vulkan, `--present mailbox` is standalone only, since DXGI does not provide the same contract.
 
-The matrix alternates D3D12/Vulkan and Vulkan/D3D12 pairs. Every pair shares a deterministic trigger schedule seed, configuration, monitor, adapter, and workload. Each child runs in its own process and saves its own raw data. The matrix rejects monitor/adapter/HDR/depth/nominal refresh/resolution/queue count mismatches. FPS caps use a CPU deadline, not a vendor low-latency integration. For full runs, stabilize thermals and repeat pairs; compare per-run distributions rather than pooling frames blindly.
+The matrix alternates D3D12/Vulkan and Vulkan/D3D12 pairs. Every pair shares a deterministic trigger schedule seed, configuration, monitor, adapter, and workload. When interop is included, the runner rotates all six three-API permutations. Each child runs in its own process and saves its own raw data. The matrix rejects monitor/adapter/HDR/depth/nominal refresh/resolution/queue count mismatches. FPS caps use a CPU deadline, not a vendor low-latency integration. For full runs, stabilize thermals and repeat pairs; compare per-run distributions rather than pooling frames blindly.
 
 ## Results and interpretation
 
@@ -68,7 +70,7 @@ The analyzer associates an ETW row to an app present only when one row falls ins
 
 ## Roadmap / deliberately not claimed
 
-- Explicit Vulkan/D3D12 external-memory and external-semaphore interop presentation path; driver-managed DXGI layered setting tested as a separately recorded configuration.
+- Driver-managed layered DXGI setting is explicitly operator-recorded with `--driver-present-label`; test it in separate runs, without assuming which mode the driver actually chose. Explore zero-copy interop if a safe, supported backbuffer-sharing path is available; current explicit interop is a full-frame copy.
 - Automated VRR/overlay and exclusive-fullscreen test fixtures with readback of actual mode; native vendor latency APIs, GPU timestamp query diagnostics, low-latency pulse runner.
 - Desktop Duplication pixel/frame-marker verification (with non-capture controls), richer equivalent scene/compute workloads and cold/warm pipeline-hitch tests.
 - Native hardware runs and confidence intervals across GPUs, displays, driver versions and Windows builds. The built-in benchmark does not establish which API is universally faster.

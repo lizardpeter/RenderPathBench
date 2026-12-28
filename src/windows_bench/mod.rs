@@ -1,4 +1,5 @@
 mod dx12;
+mod interop;
 mod vulkan;
 mod win;
 use anyhow::{Context, Result, ensure};
@@ -38,6 +39,9 @@ pub fn run(config: Config) -> Result<()> {
     let mut backend: Box<dyn Backend> = match config.api {
         Api::Dx12 => Box::new(dx12::Dx12::new(&config, &window, &adapter, &outputs)?),
         Api::Vulkan => Box::new(vulkan::Vulkan::new(&config, &window, &adapter, &outputs)?),
+        Api::VulkanDxgiCopy => {
+            Box::new(interop::Interop::new(&config, &window, &adapter, &outputs)?)
+        }
     };
     let actual = backend.actual().clone();
     ensure!(

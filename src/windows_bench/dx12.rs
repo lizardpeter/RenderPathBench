@@ -25,7 +25,8 @@ struct Slot {
     fence: u64,
 }
 pub struct Dx12 {
-    actual: Actual,
+    pub(super) actual: Actual,
+    pub(super) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     chain: IDXGISwapChain3,
     buffers: Vec<ID3D12Resource>,
@@ -163,7 +164,7 @@ impl Dx12 {
                     fence: 0,
                 });
             }
-            let pipeline = if c.workload == Workload::Clear {
+            let pipeline = if c.workload == Workload::Clear || c.api == Api::VulkanDxgiCopy {
                 None
             } else {
                 Some(make_pipeline(&device, format)?)
@@ -194,7 +195,7 @@ impl Dx12 {
             let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
             let actual = Actual {
-                backend: Api::Dx12,
+                backend: c.api,
                 adapter: a.name.clone(),
                 adapter_luid: a.luid.clone(),
                 driver: "DXGI; record installed Windows display driver via Run-Matrix.ps1".into(),
@@ -214,6 +215,7 @@ impl Dx12 {
             };
             Ok(Self {
                 actual,
+                device,
                 queue,
                 chain,
                 buffers,
@@ -446,5 +448,74 @@ fn make_pipeline(
         let result = device.CreateGraphicsPipelineState(&pd);
         ManuallyDrop::drop(&mut pd.pRootSignature);
         Ok((root, result?))
+    }
+}
+
+/// Explicit full-frame GPU copy from an externally shared D3D12 texture, then flip-model Present.
+/// The shared fence is signaled by Vulkan at want; the DX queue signals done after copy.
+impl Dx12 {
+    pub(super) fn copy_present(
+        &mut self,
+        frame: u64,
+        source: &ID3D12Resource,
+        external: &ID3D12Fence,
+        want: u64,
+        done: u64,
+        submit: i64,
+    ) -> Result<Times> {
+        unsafe {
+            let i = self.chain.GetCurrentBackBufferIndex() as usize;
+            let count = self.slots.len();
+            let slot = &mut self.slots[frame as usize % count];
+            slot.allocator.Reset()?;
+            slot.list.Reset(&slot.allocator, None)?;
+            transition(
+                &slot.list,
+                source,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            transition(
+                &slot.list,
+                &self.buffers[i],
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            slot.list.CopyResource(&self.buffers[i], source);
+            transition(
+                &slot.list,
+                source,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            );
+            transition(
+                &slot.list,
+                &self.buffers[i],
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PRESENT,
+            );
+            slot.list.Close()?;
+            // GPU-side wait, not a CPU flush; Vulkan submission occurs before this wait.
+            self.queue.Wait(external, want)?;
+            self.queue
+                .ExecuteCommandLists(&[Some(slot.queue_list.clone())]);
+            self.queue.Signal(external, done)?;
+            let value = self.next_fence;
+            self.queue.Signal(&self.fence, value)?;
+            slot.fence = value;
+            self.next_fence += 1;
+            let present_start = win::qpc();
+            let result = self.chain.Present(self.sync, self.flags);
+            let present_end = win::qpc();
+            ensure!(
+                result == windows::core::HRESULT(0),
+                "DXGI interop Present failed: {result:?}"
+            );
+            Ok(Times {
+                submit,
+                present_start,
+                present_end,
+            })
+        }
     }
 }

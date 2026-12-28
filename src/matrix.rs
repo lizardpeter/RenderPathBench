@@ -41,6 +41,9 @@ pub struct Matrix {
     /// Pairs per matrix. API order alternates to balance thermal/order effects.
     #[arg(long, default_value_t = 3)]
     pub repeats: u32,
+    /// Include the explicit Vulkan shared-texture -> D3D12 copy -> DXGI path; use multiples of six repeats for full order balance.
+    #[arg(long)]
+    pub include_interop: bool,
     #[arg(long, default_value_t = 0)]
     pub cap: u32,
     #[arg(long, value_enum, default_value = "clear")]
@@ -51,6 +54,8 @@ pub struct Matrix {
     pub seed: u64,
     #[arg(long)]
     pub adapter: Option<String>,
+    #[arg(long, default_value = "unrecorded")]
+    pub driver_present_label: String,
     /// Allow unequal actual swapchain buffer counts, clearly flagged as incomparable.
     #[arg(long)]
     pub allow_different_buffers: bool,
@@ -167,13 +172,28 @@ pub fn run(m: Matrix) -> Result<()> {
     let mut previous: Option<Metadata> = None;
     let mut same_buffers = true;
     for pair in 1..=m.repeats {
-        let apis = if pair % 2 == 1 {
-            [Api::Dx12, Api::Vulkan]
+        // All six permutations of the three APIs, or AB/BA for the default.
+        let orders = [
+            [Api::Dx12, Api::Vulkan, Api::VulkanDxgiCopy],
+            [Api::Vulkan, Api::VulkanDxgiCopy, Api::Dx12],
+            [Api::VulkanDxgiCopy, Api::Dx12, Api::Vulkan],
+            [Api::Dx12, Api::VulkanDxgiCopy, Api::Vulkan],
+            [Api::VulkanDxgiCopy, Api::Vulkan, Api::Dx12],
+            [Api::Vulkan, Api::Dx12, Api::VulkanDxgiCopy],
+        ];
+        let apis = if m.include_interop {
+            orders[(pair as usize - 1) % orders.len()].to_vec()
+        } else if pair % 2 == 1 {
+            vec![Api::Dx12, Api::Vulkan]
         } else {
-            [Api::Vulkan, Api::Dx12]
+            vec![Api::Vulkan, Api::Dx12]
         };
         for (order, api) in apis.into_iter().enumerate() {
-            let label = if api == Api::Dx12 { "dx12" } else { "vulkan" };
+            let label = match api {
+                Api::Dx12 => "dx12",
+                Api::Vulkan => "vulkan",
+                Api::VulkanDxgiCopy => "vulkan-dxgi-copy",
+            };
             let stem = format!("pair-{pair:02}-{}-{label}", order + 1);
             let out = m.out.join(&stem);
             let cfg = Config {
@@ -193,6 +213,7 @@ pub fn run(m: Matrix) -> Result<()> {
                 draw_calls: m.draw_calls,
                 seed: m.seed.wrapping_add(pair as u64),
                 adapter: m.adapter.clone(),
+                driver_present_label: m.driver_present_label.clone(),
                 strict_buffers: !m.allow_different_buffers,
                 waitable: false,
                 out: out.clone(),
@@ -281,7 +302,7 @@ pub fn run(m: Matrix) -> Result<()> {
             });
         }
     }
-    let output = serde_json::json!({"schema":1,"equal_buffer_counts":same_buffers,"rows":rows,"note":"Per-run metrics, no cross-API winner inferred. Inspect present modes and trigger matching coverage. Physical display latency is unmeasured."});
+    let output = serde_json::json!({"schema":1,"equal_buffer_counts":same_buffers,"driver_present_label":m.driver_present_label,"rows":rows,"note":"Per-run metrics, no cross-API winner inferred. Inspect present modes and trigger matching coverage. Physical display latency is unmeasured."});
     fs::write(
         m.out.join("comparison.json"),
         serde_json::to_string_pretty(&output)?,

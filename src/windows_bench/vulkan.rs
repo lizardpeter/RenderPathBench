@@ -512,7 +512,10 @@ impl Drop for Vulkan {
     }
 }
 
-fn make_pipeline(d: &Device, format: vk::Format) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
+pub(super) fn make_pipeline(
+    d: &Device,
+    format: vk::Format,
+) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
     unsafe {
         let words = |bytes: &[u8]| ash::util::read_spv(&mut std::io::Cursor::new(bytes));
         let v = words(include_bytes!("../../shaders/workload.vs.spv"))?;
