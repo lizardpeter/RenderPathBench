@@ -27,6 +27,15 @@ jobs:
         shell: pwsh
         continue-on-error: true
         run: ./tools/Probe-HostedWindows.ps1 -Exe ./target/release/renderpathbench.exe
+      - name: Replay official PresentMon v2.6.1 ETL fixture and verify parser
+        shell: pwsh
+        run: |
+          $pm = Join-Path (Get-Location) 'presentmon-ci.exe'
+          if (!(Test-Path $pm)) {
+            Invoke-WebRequest -Uri 'https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-2.6.1-x64.exe' -OutFile $pm
+          }
+          if ((Get-FileHash $pm -Algorithm SHA256).Hash.ToLower() -ne '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a') { throw 'PresentMon hash mismatch' }
+          ./tools/Test-PresentMonReplay.ps1 -Exe ./target/release/renderpathbench.exe -PresentMon $pm
       - uses: actions/upload-artifact@v4
         if: always()
         with:

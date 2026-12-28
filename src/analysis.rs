@@ -138,11 +138,17 @@ struct Summary {
     warning: String,
 }
 fn get<'a>(h: &csv::StringRecord, row: &'a csv::StringRecord, n: &str) -> Option<&'a str> {
-    h.iter().position(|v| v == n).and_then(|i| row.get(i))
+    h.iter().position(|v| v.eq_ignore_ascii_case(n)).and_then(|i| row.get(i))
 }
 fn read_presentmon(path: &Path, pid: u32) -> Result<Vec<PresentRow>> {
-    let mut r = csv::Reader::from_path(path)?;
+    parse_presentmon(csv::Reader::from_path(path)?, pid)
+}
+fn parse_presentmon<R: std::io::Read>(mut r: csv::Reader<R>, pid: u32) -> Result<Vec<PresentRow>> {
     let h = r.headers()?.clone();
+    // PresentMon v2.6.1 v1 metrics use lower-case "ms" prefixes.
+    // Treat case variants equivalently, and reject ambiguous duplicate headers.
+    let mut seen = BTreeSet::new();
+    ensure!(h.iter().all(|v| seen.insert(v.to_ascii_lowercase())), "Duplicate PresentMon column names");
     for k in [
         "ProcessID",
         "QPCTime",
@@ -152,16 +158,14 @@ fn read_presentmon(path: &Path, pid: u32) -> Result<Vec<PresentRow>> {
         "SwapChainAddress",
     ] {
         ensure!(
-            h.iter().any(|v| v == k),
+            h.iter().any(|v| v.eq_ignore_ascii_case(k)),
             "Missing PresentMon column {k}; use --v1_metrics --qpc_time with display tracking"
         );
     }
     let mut out = Vec::new();
     for row in r.records() {
         let row = row?;
-        if get(&h, &row, "ProcessID").and_then(|x| x.parse().ok()) != Some(pid) {
-            continue;
-        }
+        // ETW status is session-wide, not specific to the target process.
         if ["EtwEventsLost", "EtwBuffersLost", "OverflowedPresents"]
             .iter()
             .any(|k| {
@@ -171,6 +175,9 @@ fn read_presentmon(path: &Path, pid: u32) -> Result<Vec<PresentRow>> {
             })
         {
             anyhow::bail!("PresentMon reported lost events; rerun trace");
+        }
+        if get(&h, &row, "ProcessID").and_then(|x| x.parse().ok()) != Some(pid) {
+            continue;
         }
         let Some(qpc) = get(&h, &row, "QPCTime").and_then(|s| s.parse::<i64>().ok()) else {
             continue;
@@ -206,6 +213,25 @@ fn read_presentmon(path: &Path, pid: u32) -> Result<Vec<PresentRow>> {
     }
     out.sort_by_key(|x| x.qpc);
     Ok(out)
+}
+/// Validate a standalone PresentMon CSV without associating it with unrelated
+/// renderer timestamps (e.g. when replaying an upstream ETL fixture).
+pub fn inspect_presentmon(path: &Path, pid: u32) -> Result<()> {
+    let rows = read_presentmon(path, pid)?;
+    ensure!(!rows.is_empty(), "PresentMon had no rows for this PID");
+    let displayed: Vec<_> = rows.iter().filter_map(|p| p.displayed).collect();
+    let gpu: Vec<_> = rows.iter().filter_map(|p| p.gpu_active).collect();
+    let complete: Vec<_> = rows.iter().filter_map(|p| p.render_complete).collect();
+    let dropped = rows.iter().filter(|p| p.dropped).count();
+    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+        "pid": pid, "rows": rows.len(), "shown": displayed.len(), "dropped": dropped,
+        "first_qpc": rows.first().unwrap().qpc, "last_qpc": rows.last().unwrap().qpc,
+        "present_to_reported_display_ms": Stats::of(&displayed),
+        "gpu_active_reported_ms": Stats::of(&gpu),
+        "present_to_render_complete_reported_ms": Stats::of(&complete),
+        "scope": "Standalone trace diagnostics only; no application frame association or physical latency measurement"
+    }))?);
+    Ok(())
 }
 /// Accept a frame association only if exactly one observed present falls within
 /// its app call window or 2 ms after return AND it belongs to no other frame's window.
@@ -404,6 +430,42 @@ pub fn analyze(run: &Path, pm: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Column spellings/order from PresentMon v2.6.1 CsvOutput.cpp;
+    // values below are synthetic to make the expected behavior explicit.
+    const V1_HEADER: &str = "Application,ProcessID,SwapChainAddress,Runtime,SyncInterval,PresentFlags,Dropped,TimeInSeconds,msInPresentAPI,msBetweenPresents,AllowsTearing,PresentMode,msUntilRenderComplete,msUntilDisplayed,msBetweenDisplayChange,msFlipDelay,msUntilRenderStart,msGPUActive,msGPUVideoActive,msSinceInput,QPCTime,EtwBufferFillPct,EtwBuffersInUse,EtwTotalBuffers,EtwEventsLost,EtwBuffersLost,OverflowedPresents";
+    fn parse_fixture(rows: &str) -> Result<Vec<PresentRow>> {
+        let text = format!("\u{feff}{V1_HEADER}\n{rows}");
+        parse_presentmon(csv::Reader::from_reader(text.as_bytes()), 42)
+    }
+    #[test]
+    fn real_v1_header_handles_shown_dropped_pid_and_gpu_metrics() {
+        let rows = parse_fixture(concat!(
+            "bench.exe,42,0x1,DXGI,1,0,1,0.1,0.1,4.0,0,Composed: Flip,0.7,0,0,0,0,0.5,0,0,200,0,2,256,0,0,0\n",
+            "other.exe,43,0x2,DXGI,1,0,0,0.1,0.1,4.0,0,Composed: Flip,0.8,4.5,4.5,0,0,0.3,0,0,150,0,2,256,0,0,0\n",
+            "bench.exe,42,0x1,DXGI,1,0,0,0.1,0.1,4.0,0,Hardware: Independent Flip,1.25,8.5,8.5,0,0,0.75,0,0,100,0,2,256,0,0,0\n"
+        )).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].qpc, 100);
+        assert_eq!(rows[0].displayed, Some(8.5));
+        assert_eq!(rows[0].gpu_active, Some(0.75));
+        assert_eq!(rows[0].render_complete, Some(1.25));
+        assert_eq!(rows[0].mode, "Hardware: Independent Flip");
+        assert!(rows[1].dropped && rows[1].displayed.is_none());
+    }
+    #[test]
+    fn session_loss_rejected_even_in_non_target_row() {
+        let err = parse_fixture(
+            "other.exe,43,0x2,DXGI,1,0,0,0.1,0.1,4.0,0,Composed: Flip,0.8,4.5,4.5,0,0,0.3,0,0,150,0,2,256,1,0,0\n"
+        ).unwrap_err();
+        assert!(err.to_string().contains("lost events"));
+    }
+    #[test]
+    fn legacy_uppercase_headers_and_optional_metrics_remain_supported() {
+        let csv = "ProcessID,QPCTime,Dropped,PresentMode,MsUntilDisplayed,SwapChainAddress\n42,100,0,Composed: Flip,3.5,0x1\n";
+        let rows = parse_presentmon(csv::Reader::from_reader(csv.as_bytes()), 42).unwrap();
+        assert_eq!(rows[0].displayed, Some(3.5));
+        assert!(rows[0].gpu_active.is_none() && rows[0].render_complete.is_none());
+    }
     #[test]
     fn legacy_csv_inputs_leave_new_phases_missing() {
         let content = "frame_id,frame_start_qpc,latch_qpc,submit_qpc,present_start_qpc,present_end_qpc,trigger_id,trigger_qpc,trigger_received_qpc,marker_code\n0,0,1,2,3,4,0,0,0,0\n";

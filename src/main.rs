@@ -33,7 +33,14 @@ enum Command {
     },
     /// List adapters and their LUID/output information (Windows only).
     Adapters,
-    /// Summarize a completed run, optionally with a PresentMon 1.x QPC CSV.
+    /// Inspect a standalone PresentMon v1-metrics QPC CSV (no renderer association).
+    InspectPresentmon {
+        #[arg(long)]
+        csv: std::path::PathBuf,
+        #[arg(long)]
+        pid: u32,
+    },
+    /// Summarize a completed run, optionally with a PresentMon v1-metrics QPC CSV.
     Analyze {
         #[arg(long)]
         run: std::path::PathBuf,
@@ -63,6 +70,7 @@ fn main() -> anyhow::Result<()> {
                 anyhow::bail!("Adapter enumeration requires Windows")
             }
         }
+        Command::InspectPresentmon { csv, pid } => analysis::inspect_presentmon(&csv, pid),
         Command::Analyze { run, presentmon } => analysis::analyze(&run, presentmon.as_deref()),
     }
 }

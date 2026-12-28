@@ -54,19 +54,31 @@ if (!$valid['vulkan']) {
 if ($valid['dx12']) {
   $captureOk=Invoke-Probe -Name 'dx12-sdr-desktop' -Arguments @('run','--api','dx12','--color','sdr','--present','immediate','--cap','60','--seconds','5','--warmup-seconds','3','--cursor-test','--pixel-capture','--capture-format','bgra8','--out','hosted-probe/dx12-sdr-desktop')
   if($captureOk){$null=Invoke-Probe -Name 'dx12-sdr-desktop-analyze' -Arguments @('analyze','--run','hosted-probe/dx12-sdr-desktop')}
+  foreach($file in @('desktop-status.json','desktop-worker.stderr.log')){
+    $path=Join-Path 'hosted-probe/dx12-sdr-desktop' $file
+    if(Test-Path $path){Get-Content $path -Tail 20 | ForEach-Object {Write-Host $_}}
+  }
 }
 if ($valid['dx12']) {
   $pm=Join-Path (Get-Location) 'presentmon-ci.exe'
   Invoke-WebRequest -Uri 'https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-2.6.1-x64.exe' -OutFile $pm
   if((Get-FileHash $pm -Algorithm SHA256).Hash.ToLower() -ne '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a'){throw 'PresentMon hash mismatch'}
   # Run ETW for native DX12 alone, even when the VM has no native Vulkan ICD.
-  $pmArgs=@('--process_name','renderpathbench.exe','--v1_metrics','--qpc_time','--timed','15','--terminate_after_timed','--track_etw_status','--session_name',"RenderPathBench-CI-$PID",'--output_file','hosted-probe/dx12-etw.csv')
+  # Capture all processes on this disposable hosted VM to distinguish a
+  # name-filter failure from an absent target ETW stream. Exact PID is still
+  # required by the benchmark analyzer; other processes do not contribute.
+  $pmArgs=@('--v1_metrics','--qpc_time','--timed','15','--terminate_after_timed','--track_etw_status','--session_name',"RenderPathBench-CI-$PID",'--output_file','hosted-probe/dx12-etw.csv')
   $collector=Start-Process -FilePath $pm -ArgumentList $pmArgs -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $root 'etw-stdout.txt') -RedirectStandardError (Join-Path $root 'etw-stderr.txt')
   Start-Sleep -Seconds 1
   $ok=Invoke-Probe -Name 'dx12-etw-render' -Arguments @('run','--api','dx12','--color','sdr','--present','immediate','--cap','60','--seconds','5','--warmup-seconds','3','--out','hosted-probe/dx12-etw')
   if(!$collector.WaitForExit(25000)){$collector.Kill($true);$collector.WaitForExit();Write-Host 'ETW collector timed out'}
   Write-Host "ETW collector exit=$($collector.ExitCode)"
   Get-Content (Join-Path $root 'etw-stderr.txt') -Tail 20 | ForEach-Object {Write-Host $_}
+  Get-Content (Join-Path $root 'etw-stdout.txt') -Tail 20 | ForEach-Object {Write-Host $_}
+  if(Test-Path 'hosted-probe/dx12-etw.csv'){
+    Get-Content 'hosted-probe/dx12-etw.csv' -TotalCount 1 | Write-Host
+    Import-Csv 'hosted-probe/dx12-etw.csv' | Group-Object Application,ProcessID | Select-Object -First 20 Name,Count | Format-Table | Out-String | Write-Host
+  } else { Write-Host 'ETW collector returned no CSV; no display timings will be claimed.' }
   if($ok -and $collector.ExitCode -eq 0 -and (Test-Path 'hosted-probe/dx12-etw.csv')){
     $null=Invoke-Probe -Name 'dx12-etw-analysis' -Arguments @('analyze','--run','hosted-probe/dx12-etw','--presentmon','hosted-probe/dx12-etw.csv')
   }

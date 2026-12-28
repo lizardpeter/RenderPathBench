@@ -114,3 +114,5 @@ The analyzer associates an ETW row to an app present only when one row falls ins
 ## Hosted Windows runtime diagnostics
 
 Public Windows CI runs a real native SDR DX12 smoke on the virtual display. When the standard runner lacks a native Vulkan driver, its browser-bundled SwiftShader DLL can be supplied explicitly with `run --api vulkan --color sdr --software-vulkan-icd <path-to-vk_swiftshader.dll>`. This accepts only a CPU device, marks its adapter as unmatched software, and never changes normal hardware LUID matching or native comparisons. CI also attempts independent SDR desktop capture and DX12 ETW; virtual/software results are functional smoke tests, not physical GPU or HDR latency data.
+
+The Windows workflow also replays a SHA-256-verified PresentMon v2.6.1 upstream ETL fixture using the pinned console executable. `inspect-presentmon --csv <file> --pid <pid>` validates and summarizes that trace alone, without associating it with unrelated renderer timestamps. This tests the real v1 CSV output contract, not the hosted VM's display performance.
