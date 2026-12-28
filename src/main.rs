@@ -3,6 +3,7 @@ use renderpathbench::Config;
 
 mod analysis;
 mod matrix;
+mod suite;
 #[cfg(windows)]
 mod windows_bench;
 
@@ -18,6 +19,8 @@ enum Command {
     Run(Config),
     /// Execute a balanced matched matrix and generate JSON/CSV/HTML reports.
     Matrix(matrix::Matrix),
+    /// Run a curated queue/workload/presentation suite and retain partial results.
+    Suite(suite::Suite),
     #[command(hide = true)]
     RunConfig {
         #[arg(long)]
@@ -40,6 +43,7 @@ fn main() -> anyhow::Result<()> {
             run(serde_json::from_reader(std::fs::File::open(config)?)?)
         }
         Command::Matrix(c) => matrix::run(c),
+        Command::Suite(c) => suite::run(c),
         Command::Adapters => {
             #[cfg(windows)]
             {

@@ -40,6 +40,10 @@ struct Summary {
     frame_time_ms: Option<Stats>,
     present_call_ms: Option<Stats>,
     slot_wait_and_latch_ms: Option<Stats>,
+    gpu_fence_wait_ms: Option<Stats>,
+    image_acquire_ms: Option<Stats>,
+    dxgi_waitable_ms: Option<Stats>,
+    dxgi_index_lookup_ms: Option<Stats>,
     latch_to_submit_ms: Option<Stats>,
     submit_to_present_call_ms: Option<Stats>,
     trigger_to_latch_ms: Option<Stats>,
@@ -290,9 +294,16 @@ pub fn analyze(run: &Path, pm: Option<&Path>) -> Result<()> {
     } else {
         None
     };
+    let phase = |pick: fn(&Frame) -> Option<i64>| -> Option<Stats> {
+        Stats::of(&f.iter().filter_map(pick).filter(|&v| v >= 0).map(|v| qpc_ms(v, freq)).collect::<Vec<_>>())
+    };
     let result=Summary{actual:meta.actual,frames:f.len(),seconds:elapsed,fps:(f.len()-1) as f64/elapsed,
         frame_time_ms:Stats::of(&intervals),present_call_ms:Stats::of(&calls),
         slot_wait_and_latch_ms:Stats::of(&f.iter().map(|x|qpc_ms(x.latch_qpc-x.frame_start_qpc,freq)).collect::<Vec<_>>()),
+        gpu_fence_wait_ms:phase(|x| x.gpu_fence_wait_ticks),
+        image_acquire_ms:phase(|x| x.image_acquire_ticks),
+        dxgi_waitable_ms:phase(|x| x.dxgi_waitable_ticks),
+        dxgi_index_lookup_ms:phase(|x| x.dxgi_index_lookup_ticks),
         latch_to_submit_ms:Stats::of(&f.iter().map(|x|qpc_ms(x.submit_qpc-x.latch_qpc,freq)).collect::<Vec<_>>()),
         submit_to_present_call_ms:Stats::of(&f.iter().map(|x|qpc_ms(x.present_start_qpc-x.submit_qpc,freq)).collect::<Vec<_>>()),
         trigger_to_latch_ms:Stats::of(&latch),
@@ -306,6 +317,12 @@ pub fn analyze(run: &Path, pm: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_csv_inputs_leave_new_phases_missing() {
+        let content = "frame_id,frame_start_qpc,latch_qpc,submit_qpc,present_start_qpc,present_end_qpc,trigger_id,trigger_qpc,trigger_received_qpc,marker_code\n0,0,1,2,3,4,0,0,0,0\n";
+        let row: Frame = csv::Reader::from_reader(content.as_bytes()).deserialize().next().unwrap().unwrap();
+        assert!(row.gpu_fence_wait_ticks.is_none() && row.image_acquire_ticks.is_none());
+    }
     fn f(t: i64) -> Frame {
         Frame {
             frame_id: 0,
@@ -318,6 +335,10 @@ mod tests {
             trigger_qpc: t - 5,
             trigger_received_qpc: t - 4,
             marker_code: 1,
+            gpu_fence_wait_ticks: None,
+            image_acquire_ticks: None,
+            dxgi_waitable_ticks: None,
+            dxgi_index_lookup_ticks: None,
         }
     }
     fn p(t: i64) -> PresentRow {

@@ -6,7 +6,7 @@ RenderPathBench measures the rendering and presentation paths independently on t
 
 ## Status
 
-The initial implementation contains direct D3D12 and Ash/Vulkan rendering backends, an experimental explicit Vulkan-to-D3D12-copy-to-DXGI presentation path, shared presentation/graphics workloads, HDR10/scRGB/SDR format selection, deterministic randomized application-message markers, adapter matching by LUID, a balanced automated A/B runner and CSV/JSON/HTML reporting. Both Windows backends are cross-type-checked; CPU analysis tests can run on Linux. **Native Windows SDR rendering and D3D12 HDR10 rendering have been exercised. HDR Vulkan, ETW display timing and the experimental interop path remain unverified.** No illustrative numbers are presented as results.
+The initial implementation contains direct D3D12 and Ash/Vulkan rendering backends, an experimental explicit Vulkan-to-D3D12-copy-to-DXGI presentation path, shared presentation/graphics workloads, HDR10/scRGB/SDR format selection, deterministic randomized application-message markers, adapter matching by LUID, a balanced automated A/B runner and CSV/JSON/HTML reporting. Both Windows backends are cross-type-checked; CPU analysis tests can run on Linux. **Native Windows SDR rendering and D3D12 HDR10 rendering have been exercised. Both native HDR10 paths have completed uncapped, balanced A/B rendering. ETW display timing and experimental interop remain unverified.** No illustrative numbers are presented as results.
 
 ## Quick start (Windows)
 
@@ -33,6 +33,20 @@ For ETW display timing, obtain the official [PresentMon console executable](http
 **Enable HDR on the Windows display first** for HDR10 or scRGB. If the requested exact format, color space, present mode, Vulkan feature or swapchain count is unavailable, the run refuses instead of silently falling back. The current primary desktop monitor is the target; put the intended HDR display on the primary monitor. Borderless uses its physical size; windowed uses the requested client dimensions. Optionally select an adapter by LUID using `--adapter`. A hybrid render/output configuration is recorded explicitly. Independent flip is an observed result, not a promise.
 
 Use fresh output directories. Push Escape or close the window to abort the run (never considered a completed sample). The benchmark keeps screen-wide marker changes low contrast by design, but anyone sensitive to repeated visual changes should not watch the test. It does not change OS HDR, VRR, display modes, drivers or global power settings.
+
+## Automated diagnostic suite
+
+The queue-only profile isolates 1/2/3 frames in flight without ETW, useful for diagnosing a clear-only FPS gap. Quick additionally includes CPU draw overhead, GPU fill, matched capped FIFO/immediate and a separately labeled DXGI waitable experiment. Presentation runs only bounded-rate display cases. Full adds 2/4 buffers, additional queue depths, 120/360 FPS caps, heavier draw/fill, and windowed mode. The profile is a controlled scenario sweep, not a full factorial.
+
+```powershell
+.\renderpathbench.exe suite --out results\queue --profile queue --colors hdr10 --seconds 8 --warmup-seconds 5 --repeats 2
+.\renderpathbench.exe suite --out results\display --profile presentation --colors hdr10 --presentmon C:\Tools\PresentMon.exe
+.\renderpathbench.exe suite --out results\full --profile full --colors sdr,hdr10,scrgb --include-interop --plan-only
+```
+
+Remove `--plan-only` to run the full suite. The plan reports the number of runs and minimum duration. Every case writes a separate comparison; the suite saves `suite.html`, `suite.csv` and `suite.json` incrementally. Unsupported or incomplete cases remain visible; ETW failure retains app-side data, reports the error and skips further capture attempts instead of hiding missing data or repeatedly retrying.
+
+The raw frame log now separates CPU GPU-fence waits, Vulkan image acquisition, DXGI waitable waits and DXGI backbuffer-index lookup. Index lookup is nested inside latch-to-submit; do not add it again. GPU execution is measured separately when PresentMon captures GPU activity; the CPU fence timer is *not* a GPU timestamp query. Matrix also supports `--dx12-waitable` for an intentionally different queue policy and `--allow-capture-failure` to retain application data if ETW fails. Older CSV files remain readable; missing phase measurements stay null.
 
 ## Native workload comparison
 

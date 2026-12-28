@@ -339,12 +339,14 @@ impl Backend for Vulkan {
     fn actual(&self) -> &Actual {
         &self.actual
     }
-    fn prepare(&mut self, frame: u64) -> Result<()> {
+    fn prepare(&mut self, frame: u64) -> Result<renderpathbench::PrepareTimes> {
         unsafe {
             let slot_index = frame as usize % self.slots.len();
             let slot = &self.slots[slot_index];
+            let before_fence = win::qpc();
             self.device
                 .wait_for_fences(&[slot.fence], true, 5_000_000_000)?;
+            let after_fence = win::qpc();
             let (image, suboptimal) = self.swap_api.acquire_next_image(
                 self.swap,
                 5_000_000_000,
@@ -352,8 +354,9 @@ impl Backend for Vulkan {
                 vk::Fence::null(),
             )?;
             ensure!(!suboptimal, "Vulkan swapchain suboptimal; display changed");
+            let acquire = win::qpc() - after_fence;
             self.acquired = Some((slot_index, image as usize));
-            Ok(())
+            Ok(renderpathbench::PrepareTimes {gpu_fence_wait_ticks: Some(after_fence - before_fence), image_acquire_ticks: Some(acquire), dxgi_waitable_ticks: None})
         }
     }
     fn draw_present(&mut self, _frame: u64, color: [f32; 4]) -> Result<Times> {
@@ -478,6 +481,7 @@ impl Backend for Vulkan {
                 submit,
                 present_start,
                 present_end,
+                dxgi_index_lookup_ticks: None,
             })
         }
     }

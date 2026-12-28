@@ -284,21 +284,28 @@ impl Backend for Dx12 {
     fn actual(&self) -> &Actual {
         &self.actual
     }
-    fn prepare(&mut self, frame: u64) -> Result<()> {
+    fn prepare(&mut self, frame: u64) -> Result<renderpathbench::PrepareTimes> {
+        let start = win::qpc();
         self.wait_fence(self.slots[frame as usize % self.slots.len()].fence)?;
+        let fence = win::qpc() - start;
+        let mut waitable = None;
         if let Some(h) = self.waitable {
+            let start = win::qpc();
             unsafe {
                 ensure!(
                     WaitForSingleObject(h, 5000) == WAIT_OBJECT_0,
                     "DXGI frame latency wait timeout"
                 );
             }
+            waitable = Some(win::qpc() - start);
         }
-        Ok(())
+        Ok(renderpathbench::PrepareTimes { gpu_fence_wait_ticks: Some(fence), image_acquire_ticks: None, dxgi_waitable_ticks: waitable })
     }
     fn draw_present(&mut self, frame: u64, color: [f32; 4]) -> Result<Times> {
         unsafe {
+            let lookup_start = win::qpc();
             let i = self.chain.GetCurrentBackBufferIndex() as usize;
+            let lookup_ticks = win::qpc() - lookup_start;
             let count = self.slots.len();
             let slot = &mut self.slots[frame as usize % count];
             slot.allocator.Reset()?;
@@ -349,6 +356,7 @@ impl Backend for Dx12 {
                 submit,
                 present_start,
                 present_end,
+                dxgi_index_lookup_ticks: Some(lookup_ticks),
             })
         }
     }
@@ -464,7 +472,9 @@ impl Dx12 {
         submit: i64,
     ) -> Result<Times> {
         unsafe {
+            let lookup_start = win::qpc();
             let i = self.chain.GetCurrentBackBufferIndex() as usize;
+            let lookup_ticks = win::qpc() - lookup_start;
             let count = self.slots.len();
             let slot = &mut self.slots[frame as usize % count];
             slot.allocator.Reset()?;
@@ -515,6 +525,7 @@ impl Dx12 {
                 submit,
                 present_start,
                 present_end,
+                dxgi_index_lookup_ticks: Some(lookup_ticks),
             })
         }
     }

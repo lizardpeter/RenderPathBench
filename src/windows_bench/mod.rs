@@ -3,7 +3,7 @@ mod interop;
 mod vulkan;
 mod win;
 use anyhow::{Context, Result, ensure};
-use renderpathbench::{Actual, Api, Config, Frame, Metadata, Times, marker};
+use renderpathbench::{Actual, Api, Config, Frame, Metadata, PrepareTimes, Times, marker};
 use std::{
     io::Write,
     path::Path,
@@ -16,7 +16,7 @@ use std::{
 pub trait Backend {
     fn actual(&self) -> &Actual;
     /// Wait for a reusable frame slot before late sampling the input.
-    fn prepare(&mut self, frame: u64) -> Result<()>;
+    fn prepare(&mut self, frame: u64) -> Result<PrepareTimes>;
     fn draw_present(&mut self, frame: u64, color: [f32; 4]) -> Result<Times>;
     fn finish(&mut self) -> Result<()>;
 }
@@ -110,7 +110,7 @@ pub fn run(config: Config) -> Result<()> {
                 next_deadline = (next_deadline + period).max(win::qpc());
             }
             let start = win::qpc();
-            backend.prepare(frame_id)?;
+            let prepare = backend.prepare(frame_id)?;
             if !window.pump() {
                 end_reason = "window closed or Escape".into();
                 break;
@@ -135,6 +135,10 @@ pub fn run(config: Config) -> Result<()> {
                     trigger_qpc,
                     trigger_received_qpc: recv,
                     marker_code,
+                    gpu_fence_wait_ticks: prepare.gpu_fence_wait_ticks,
+                    image_acquire_ticks: prepare.image_acquire_ticks,
+                    dxgi_waitable_ticks: prepare.dxgi_waitable_ticks,
+                    dxgi_index_lookup_ticks: t.dxgi_index_lookup_ticks,
                 });
             }
             frame_id += 1;

@@ -179,12 +179,28 @@ pub struct Frame {
     pub trigger_qpc: i64,
     pub trigger_received_qpc: i64,
     pub marker_code: u32,
+    // Optional for compatibility with previously recorded CSVs.
+    #[serde(default)]
+    pub gpu_fence_wait_ticks: Option<i64>,
+    #[serde(default)]
+    pub image_acquire_ticks: Option<i64>,
+    #[serde(default)]
+    pub dxgi_waitable_ticks: Option<i64>,
+    #[serde(default)]
+    pub dxgi_index_lookup_ticks: Option<i64>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrepareTimes {
+    pub gpu_fence_wait_ticks: Option<i64>,
+    pub image_acquire_ticks: Option<i64>,
+    pub dxgi_waitable_ticks: Option<i64>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Times {
     pub submit: i64,
     pub present_start: i64,
     pub present_end: i64,
+    pub dxgi_index_lookup_ticks: Option<i64>,
 }
 
 /// ST-2084 encoding from luminance in cd/m². No OS/display response is inferred.

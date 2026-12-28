@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct Matrix {
     #[arg(long)]
     pub out: PathBuf,
@@ -59,6 +59,12 @@ pub struct Matrix {
     /// Allow unequal actual swapchain buffer counts, clearly flagged as incomparable.
     #[arg(long)]
     pub allow_different_buffers: bool,
+    /// Compare DX12's latency waitable swapchain to native Vulkan; intentionally different queue policy.
+    #[arg(long)]
+    pub dx12_waitable: bool,
+    /// Retain app-side results when ETW fails; explicitly flag missing display metrics.
+    #[arg(long)]
+    pub allow_capture_failure: bool,
 }
 #[derive(Serialize)]
 struct Row {
@@ -67,9 +73,24 @@ struct Row {
     pair: u32,
     order: u32,
     fps: f64,
+    buffer_count: u32,
+    frames_in_flight: u32,
+    dxgi_waitable: bool,
+    frame_p50_ms: f64,
     frame_p95_ms: f64,
     frame_p99_ms: f64,
     trigger_to_present_p50_ms: Option<f64>,
+    trigger_to_present_p95_ms: Option<f64>,
+    fence_mean_ms: Option<f64>,
+    fence_p95_ms: Option<f64>,
+    acquire_mean_ms: Option<f64>,
+    acquire_p95_ms: Option<f64>,
+    waitable_mean_ms: Option<f64>,
+    dxgi_index_mean_ms: Option<f64>,
+    record_mean_ms: Option<f64>,
+    submit_mean_ms: Option<f64>,
+    present_mean_ms: Option<f64>,
+    capture_error: Option<String>,
     pm_display_p50_ms: Option<f64>,
     pm_gpu_active_p50_ms: Option<f64>,
     pm_gpu_active_p95_ms: Option<f64>,
@@ -208,7 +229,7 @@ fn wait_capture(child: &mut std::process::Child, stdout: &Path, stderr: &Path, e
         std::thread::sleep(Duration::from_millis(100));
     }
 }
-fn compare(meta: &Metadata, other: &Metadata, allow_buffers: bool) -> Result<()> {
+fn compare(meta: &Metadata, other: &Metadata, allow_buffers: bool, allow_waitable: bool) -> Result<()> {
     let a = &meta.actual;
     let b = &other.actual;
     ensure!(
@@ -238,7 +259,7 @@ fn compare(meta: &Metadata, other: &Metadata, allow_buffers: bool) -> Result<()>
         "different frame permit counts"
     );
     ensure!(
-        a.present_request == b.present_request && !a.waitable && !b.waitable,
+        a.present_request == b.present_request && (allow_waitable || (!a.waitable && !b.waitable)),
         "different presentation policy"
     );
     Ok(())
@@ -267,6 +288,7 @@ pub fn run(m: Matrix) -> Result<()> {
     let mut rows = Vec::new();
     let mut previous: Option<Metadata> = None;
     let mut same_buffers = true;
+    let mut capture_unavailable: Option<String> = None;
     for pair in 1..=m.repeats {
         // All six permutations of the three APIs, or AB/BA for the default.
         let orders = [
@@ -311,7 +333,7 @@ pub fn run(m: Matrix) -> Result<()> {
                 adapter: m.adapter.clone(),
                 driver_present_label: m.driver_present_label.clone(),
                 strict_buffers: !m.allow_different_buffers,
-                waitable: false,
+                waitable: m.dx12_waitable && api == Api::Dx12,
                 out: out.clone(),
             };
             cfg.validate()?;
@@ -325,7 +347,8 @@ pub fn run(m: Matrix) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)?.as_millis();
             let pm_session = format!("RenderPathBench-{}-{nonce}", std::process::id());
             let duration = capture_seconds(m.warmup_seconds, m.seconds).to_string();
-            let mut pm_child = if let Some(path) = &m.presentmon {
+            let mut capture_error = capture_unavailable.as_ref().map(|s| format!("ETW skipped after previous failure: {s}"));
+            let mut pm_child = if let Some(path) = m.presentmon.as_ref().filter(|_| capture_error.is_none()) {
                 let log = fs::File::create(&pm_log)?;
                 let err = fs::File::create(&pm_err)?;
                 // Filter by executable name to let ETW start BEFORE the render
@@ -349,9 +372,15 @@ pub fn run(m: Matrix) -> Result<()> {
                     .spawn()?;
                 if let Err(e) = wait_capture_ready(&mut child, &pm_log, &pm_err, &pm_session) {
                     clean_capture(&mut child, path, &pm_session);
-                    return Err(e.context("PresentMon preflight failed before renderer startup"));
+                    if !m.allow_capture_failure {
+                        return Err(e.context("PresentMon preflight failed before renderer startup"));
+                    }
+                    capture_error = Some(format!("PresentMon preflight: {e:#}"));
+                    eprintln!("ETW unavailable; retaining application-only run: {e:#}");
+                    None
+                } else {
+                    Some(child)
                 }
-                Some(child)
             } else {
                 None
             };
@@ -374,18 +403,33 @@ pub fn run(m: Matrix) -> Result<()> {
                 if !status.success() {
                     clean_capture(&mut pm, m.presentmon.as_deref().unwrap(), &pm_session);
                 } else {
-                    wait_capture(&mut pm, &pm_log, &pm_err, m.presentmon.as_deref().unwrap(), &pm_session)?;
-                    ensure!(pm_csv.is_file(), "PresentMon produced no CSV for target; inspect {} and {}", pm_log.display(), pm_err.display());
+                    let capture = wait_capture(&mut pm, &pm_log, &pm_err, m.presentmon.as_deref().unwrap(), &pm_session)
+                        .and_then(|_| { ensure!(pm_csv.is_file(), "PresentMon produced no CSV for target; inspect {} and {}", pm_log.display(), pm_err.display()); Ok(()) });
+                    if let Err(e) = capture {
+                        if !m.allow_capture_failure { return Err(e); }
+                        capture_error = Some(format!("{e:#}"));
+                        eprintln!("ETW capture invalid; retaining application-only run: {e:#}");
+                    }
                 }
             }
             ensure!(status.success(), "benchmark child failed: {stem}: {status}");
-            super::analysis::analyze(&out, m.presentmon.as_ref().map(|_| pm_csv.as_path()))?;
+            let pm_path = if capture_error.is_none() && m.presentmon.is_some() { Some(pm_csv.as_path()) } else { None };
+            if let Err(e) = super::analysis::analyze(&out, pm_path) {
+                if !m.allow_capture_failure || pm_path.is_none() { return Err(e); }
+                capture_error = Some(format!("ETW analysis: {e:#}"));
+                eprintln!("ETW analysis invalid; retaining application-only run: {e:#}");
+                super::analysis::analyze(&out, None)?;
+            }
+            if capture_unavailable.is_none() && capture_error.is_some() {
+                capture_unavailable = capture_error.clone();
+            }
             let meta: Metadata =
                 serde_json::from_reader(fs::File::open(out.join("metadata.json"))?)?;
             if let Some(p) = &previous {
-                compare(p, &meta, m.allow_different_buffers)?;
+                compare(p, &meta, m.allow_different_buffers, m.dx12_waitable)?;
                 same_buffers &= p.actual.buffer_count == meta.actual.buffer_count;
             }
+            let actual = meta.actual.clone();
             previous = Some(meta);
             let j: Value = serde_json::from_reader(fs::File::open(out.join("summary.json"))?)?;
             rows.push(Row {
@@ -394,9 +438,24 @@ pub fn run(m: Matrix) -> Result<()> {
                 pair,
                 order: order as u32,
                 fps: req(&j, "/fps")?,
+                buffer_count: actual.buffer_count,
+                frames_in_flight: actual.frames_in_flight,
+                dxgi_waitable: actual.waitable,
+                frame_p50_ms: req(&j, "/frame_time_ms/p50")?,
                 frame_p95_ms: req(&j, "/frame_time_ms/p95")?,
                 frame_p99_ms: req(&j, "/frame_time_ms/p99")?,
                 trigger_to_present_p50_ms: num(&j, "/trigger_to_present_call_ms/p50"),
+                trigger_to_present_p95_ms: num(&j, "/trigger_to_present_call_ms/p95"),
+                fence_mean_ms: num(&j, "/gpu_fence_wait_ms/mean"),
+                fence_p95_ms: num(&j, "/gpu_fence_wait_ms/p95"),
+                acquire_mean_ms: num(&j, "/image_acquire_ms/mean"),
+                acquire_p95_ms: num(&j, "/image_acquire_ms/p95"),
+                waitable_mean_ms: num(&j, "/dxgi_waitable_ms/mean"),
+                dxgi_index_mean_ms: num(&j, "/dxgi_index_lookup_ms/mean"),
+                record_mean_ms: num(&j, "/latch_to_submit_ms/mean"),
+                submit_mean_ms: num(&j, "/submit_to_present_call_ms/mean"),
+                present_mean_ms: num(&j, "/present_call_ms/mean"),
+                capture_error,
                 pm_display_p50_ms: num(&j, "/presentmon/present_to_reported_display_ms/p50"),
                 pm_gpu_active_p50_ms: num(&j, "/presentmon/gpu_active_reported_ms/p50"),
                 pm_gpu_active_p95_ms: num(&j, "/presentmon/gpu_active_reported_ms/p95"),
@@ -417,7 +476,7 @@ pub fn run(m: Matrix) -> Result<()> {
             });
         }
     }
-    let output = serde_json::json!({"schema":1,"equal_buffer_counts":same_buffers,"driver_present_label":m.driver_present_label,"rows":rows,"note":"Per-run metrics, no cross-API winner inferred. Inspect present modes and trigger matching coverage. Physical display latency is unmeasured."});
+    let output = serde_json::json!({"schema":1,"equal_buffer_counts":same_buffers,"matched_wait_policy":!m.dx12_waitable,"driver_present_label":m.driver_present_label,"rows":rows,"note":"Per-run metrics, no cross-API winner inferred. Inspect present modes and trigger matching coverage. Physical display latency is unmeasured."});
     fs::write(
         m.out.join("comparison.json"),
         serde_json::to_string_pretty(&output)?,
@@ -436,12 +495,22 @@ pub fn run(m: Matrix) -> Result<()> {
     if !same_buffers {
         html.push_str("<p><strong>Not strictly comparable: unequal actual swapchain image counts.</strong></p>");
     }
+    if m.dx12_waitable {
+        html.push_str("<p><strong>Intentional policy comparison: DX12 uses a latency waitable swapchain; Vulkan does not.</strong></p>");
+    }
     html.push_str("<table><thead><tr><th>Run</th><th>API</th><th>FPS</th><th>Frame P95 ms</th><th>Frame P99 ms</th><th>App trigger → Present P50 ms</th><th>PM Present → Display P50 ms</th><th>PM Present → Display P95 ms</th><th>PM trigger → Display estimate P50 ms</th><th>Matched events</th><th>Matched frames / rows</th><th>Presentation modes</th></tr></thead><tbody>");
     for r in &rows {
         html.push_str(&format!("<tr><td><code>{}</code></td><td>{:?}</td><td>{:.1}</td><td>{:.3}</td><td>{:.3}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} / {}</td><td>{}</td></tr>",
         esc(&r.run),r.api,r.fps,r.frame_p95_ms,r.frame_p99_ms,fmt_opt(r.trigger_to_present_p50_ms),fmt_opt(r.pm_display_p50_ms),fmt_opt(r.pm_display_p95_ms),fmt_opt(r.pm_trigger_p50_ms),r.pm_trigger_samples.map(|x|x.to_string()).unwrap_or("n/a".into()),r.pm_matched_frames.map(|x|x.to_string()).unwrap_or("n/a".into()),r.pm_rows.map(|x|x.to_string()).unwrap_or("n/a".into()),esc(&r.present_modes)));
     }
-    html.push_str("</tbody></table><p>Raw frame logs, metadata and PresentMon CSV are retained beside this report. Do not infer a universal API advantage from one machine or presentation configuration.</p>");
+    html.push_str("</tbody></table><h2>Phase breakdown (mean milliseconds)</h2><table><thead><tr><th>Run</th><th>Buffers / slots</th><th>GPU fence</th><th>Vulkan acquire</th><th>DXGI waitable</th><th>DXGI index*</th><th>Latch → submit*</th><th>Submit → Present</th><th>Present call</th><th>Capture status</th></tr></thead><tbody>");
+    for r in &rows {
+        html.push_str(&format!("<tr><td>{}</td><td>{} / {}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&r.run),r.buffer_count,r.frames_in_flight,fmt_opt(r.fence_mean_ms),fmt_opt(r.acquire_mean_ms),
+            fmt_opt(r.waitable_mean_ms),fmt_opt(r.dxgi_index_mean_ms),fmt_opt(r.record_mean_ms),
+            fmt_opt(r.submit_mean_ms),fmt_opt(r.present_mean_ms),esc(r.capture_error.as_deref().unwrap_or(if r.pm_rows.is_some() {"captured"} else {"app only"}))));
+    }
+    html.push_str("</tbody></table><p>* DXGI index lookup is included in latch-to-submit, not additive. CPU fence/acquire calls measure host-side work and waiting, not GPU execution time.</p><p>Raw frame logs, metadata and PresentMon CSV are retained beside this report. Do not infer a universal API advantage from one machine or presentation configuration.</p>");
     fs::write(m.out.join("comparison.html"), html)?;
     println!("Reports: {}", m.out.display());
     Ok(())

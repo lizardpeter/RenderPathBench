@@ -387,15 +387,15 @@ impl Backend for Interop {
     fn actual(&self) -> &Actual {
         self.dx.actual()
     }
-    fn prepare(&mut self, frame: u64) -> Result<()> {
-        self.dx.prepare(frame)?;
+    fn prepare(&mut self, frame: u64) -> Result<renderpathbench::PrepareTimes> {
+        let timing = self.dx.prepare(frame)?;
         let slot = &self.slots[frame as usize % self.slots.len()];
         // DX fence retirement implies previous Vulkan signal and copy retirement.
         ensure!(
             unsafe { slot.fence.GetCompletedValue() } >= slot.done,
             "shared fence retirement mismatch"
         );
-        Ok(())
+        Ok(timing)
     }
     fn draw_present(&mut self, frame: u64, color: [f32; 4]) -> Result<Times> {
         unsafe {
