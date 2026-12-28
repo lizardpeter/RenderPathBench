@@ -60,7 +60,7 @@ pub fn run(config: Config) -> Result<()> {
     let mut frames = Vec::with_capacity((config.seconds as usize * 5000).min(3_000_000));
     let warm_start = win::qpc();
     let warm_end = warm_start + freq * i64::from(config.warmup_seconds);
-    let mut next_deadline = warm_end;
+    let mut next_deadline = warm_start;
     let mut frame_id = 0_u64;
     let mut recorded_start = None;
     let mut injector = None;
@@ -96,16 +96,18 @@ pub fn run(config: Config) -> Result<()> {
                     );
                     break;
                 }
-                if config.cap > 0 {
-                    win::wait_until(next_deadline, freq, &window)?;
-                    if !window.pump() {
-                        end_reason = "window closed or Escape".into();
-                        break;
-                    }
-                    let period = (freq / i64::from(config.cap)).max(1);
-                    // Do not compensate for missed frames with a burst.
-                    next_deadline = (next_deadline + period).max(win::qpc());
+            }
+            // Pace *every* frame, including warmup. Uncapped warmup can
+            // overwhelm a trace before a capped measurement begins.
+            if config.cap > 0 {
+                win::wait_until(next_deadline, freq, &window)?;
+                if !window.pump() {
+                    end_reason = "window closed or Escape".into();
+                    break;
                 }
+                let period = (freq / i64::from(config.cap)).max(1);
+                // Do not compensate for missed frames with a burst.
+                next_deadline = (next_deadline + period).max(win::qpc());
             }
             let start = win::qpc();
             backend.prepare(frame_id)?;

@@ -95,11 +95,28 @@ fn req(j: &Value, ptr: &str) -> Result<f64> {
 fn pathstr(p: &Path) -> Result<&str> {
     p.to_str().context("path is not UTF-8")
 }
-// PresentMon can fail to notice a PID's exit (especially if the target was
-// already alive before ETW startup). A fixed capture window avoids relying on
-// that heuristic. The tail allows the last presents to settle.
+// Start ETW before the renderer, and use a timed tail rather than relying
+// on PresentMon's target-exit heuristic.
 fn capture_seconds(warmup: u32, measured: u32) -> u32 {
-    warmup + measured + 10
+    warmup + measured + 15
+}
+// PresentMon 2.x uses UTF-16LE for redirected stdout AND stderr on Windows.
+// Decode each independently; sharing a file allows the streams to interleave.
+fn decode_console_log(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff, 0xfe])
+        || (bytes.len() > 2 && bytes[1] == 0 && bytes[3.min(bytes.len()-1)] == 0)
+    {
+        let offset = if bytes.starts_with(&[0xff, 0xfe]) { 2 } else { 0 };
+        let units: Vec<_> = bytes[offset..].chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+fn capture_log(stdout: &Path, stderr: &Path) -> Result<String> {
+    Ok(format!("{}\n{}", decode_console_log(&fs::read(stdout)?),
+        decode_console_log(&fs::read(stderr)?)))
 }
 fn trace_health(log: &str) -> Result<()> {
     for token in log.split(|c: char| c.is_whitespace() || c == ',' || c == ']') {
@@ -107,32 +124,56 @@ fn trace_health(log: &str) -> Result<()> {
             if matches!(key, "EventsLost" | "BuffersLost" | "OverflowedPresents")
                 && value.parse::<u64>().is_ok_and(|n| n > 0)
             {
-                anyhow::bail!("PresentMon capture lost events: {token}; reduce capture FPS or workload");
+                anyhow::bail!("PresentMon capture lost events: {token}; close stale benchmark traces or reduce capture FPS");
             }
+        }
+    }
+    for line in log.lines() {
+        if line.contains("ETW events were lost") || line.contains("ETW buffers were lost") {
+            anyhow::bail!("PresentMon capture lost events: {line}");
         }
     }
     Ok(())
 }
-fn wait_capture(child: &mut std::process::Child, log_path: &Path, exe: &Path, session: &str) -> Result<()> {
+fn clean_capture(child: &mut std::process::Child, exe: &Path, session: &str) {
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // Stop only this matrix's uniquely named session, never another capture.
+    let _ = Command::new(exe)
+        .args(["--terminate_existing_session", "--session_name", session])
+        .output();
+}
+fn wait_capture_ready(child: &mut std::process::Child, stdout: &Path, stderr: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = capture_log(stdout, stderr)?;
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("PresentMon exited during startup: {status}\n{log}");
+        }
+        trace_health(&log)?;
+        // The first ETW status line provides confirmation the session is live.
+        if log.contains("Started recording.") || log.contains("[ETW Status]") {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "PresentMon did not confirm trace startup: {log}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+fn wait_capture(child: &mut std::process::Child, stdout: &Path, stderr: &Path, exe: &Path, session: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         if let Some(status) = child.try_wait()? {
-            let log = fs::read_to_string(log_path).unwrap_or_default();
+            let log = capture_log(stdout, stderr)?;
             ensure!(status.success(), "PresentMon capture failed: {status}\n{log}");
             trace_health(&log)?;
+            ensure!(log.contains("Stopped recording."), "PresentMon did not confirm capture completion: {log}");
             return Ok(());
         }
         if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            // Only clean up the unique session created for this run.
-            let _ = Command::new(exe)
-                .args(["--terminate_existing_session", "--session_name", session])
-                .output();
-            anyhow::bail!(
-                "PresentMon timed capture did not finalize; inspect {} (raw CSV may be incomplete)",
-                log_path.display()
-            );
+            clean_capture(child, exe, session);
+            anyhow::bail!("PresentMon timed capture did not finalize; inspect {} and {}", stdout.display(), stderr.display());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -247,55 +288,65 @@ pub fn run(m: Matrix) -> Result<()> {
             let config_path = m.out.join(format!("{stem}.config.json"));
             fs::write(&config_path, serde_json::to_string_pretty(&cfg)?)?;
             println!("Running pair {pair}, {label}");
-            let mut game = Command::new(&exe)
-                .arg("run-config")
-                .arg("--config")
-                .arg(&config_path)
-                .spawn()?;
             let pm_csv = m.out.join(format!("{stem}.presentmon.csv"));
             let pm_log = m.out.join(format!("{stem}.presentmon.log"));
+            let pm_err = m.out.join(format!("{stem}.presentmon.stderr.log"));
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?.as_millis();
-            let pm_session = format!("RenderPathBench-{}-{}-{nonce}", std::process::id(), game.id());
+            let pm_session = format!("RenderPathBench-{}-{nonce}", std::process::id());
             let duration = capture_seconds(m.warmup_seconds, m.seconds).to_string();
             let mut pm_child = if let Some(path) = &m.presentmon {
                 let log = fs::File::create(&pm_log)?;
-                let err = log.try_clone()?;
-                let launched = Command::new(path)
+                let err = fs::File::create(&pm_err)?;
+                // Filter by executable name to let ETW start BEFORE the render
+                // process exists; analysis still filters the exact child PID.
+                let name = exe.file_name().and_then(|s| s.to_str()).context("benchmark executable name")?;
+                let mut child = Command::new(path)
                     .args([
-                        "--process_id",
-                        &game.id().to_string(),
+                        "--process_name", name,
                         "--v1_metrics",
                         "--qpc_time",
-                        "--timed",
-                        &duration,
+                        "--timed", &duration,
                         "--terminate_after_timed",
-                        "--set_circular_buffer_size",
-                        "65536",
+                        "--set_circular_buffer_size", "65536",
                         "--no_console_stats",
-                        "--session_name",
-                        &pm_session,
+                        "--session_name", &pm_session,
                         "--track_etw_status",
-                        "--output_file",
-                        pathstr(&pm_csv)?,
+                        "--output_file", pathstr(&pm_csv)?,
                     ])
                     .stdout(Stdio::from(log))
                     .stderr(Stdio::from(err))
-                    .spawn();
-                match launched {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        let _ = game.kill();
-                        let _ = game.wait();
-                        return Err(e.into());
-                    }
+                    .spawn()?;
+                if let Err(e) = wait_capture_ready(&mut child, &pm_log, &pm_err) {
+                    clean_capture(&mut child, path, &pm_session);
+                    return Err(e.context("PresentMon preflight failed before renderer startup"));
                 }
+                Some(child)
             } else {
                 None
             };
+            let launched = Command::new(&exe)
+                .arg("run-config")
+                .arg("--config")
+                .arg(&config_path)
+                .spawn();
+            let mut game = match launched {
+                Ok(child) => child,
+                Err(e) => {
+                    if let Some(mut pm) = pm_child.take() {
+                        clean_capture(&mut pm, m.presentmon.as_deref().unwrap(), &pm_session);
+                    }
+                    return Err(e.into());
+                }
+            };
             let status = game.wait()?;
             if let Some(mut pm) = pm_child.take() {
-                wait_capture(&mut pm, &pm_log, m.presentmon.as_deref().unwrap(), &pm_session)?;
+                if !status.success() {
+                    clean_capture(&mut pm, m.presentmon.as_deref().unwrap(), &pm_session);
+                } else {
+                    wait_capture(&mut pm, &pm_log, &pm_err, m.presentmon.as_deref().unwrap(), &pm_session)?;
+                    ensure!(pm_csv.is_file(), "PresentMon produced no CSV for target; inspect {} and {}", pm_log.display(), pm_err.display());
+                }
             }
             ensure!(status.success(), "benchmark child failed: {stem}: {status}");
             super::analysis::analyze(&out, m.presentmon.as_ref().map(|_| pm_csv.as_path()))?;
@@ -372,8 +423,18 @@ mod tests {
     use super::*;
     #[test]
     fn timed_capture_includes_warmup_and_tail() {
-        assert_eq!(capture_seconds(5, 15), 30);
-        assert_eq!(capture_seconds(120, 600), 730);
+        assert_eq!(capture_seconds(5, 15), 35);
+        assert_eq!(capture_seconds(120, 600), 735);
+    }
+    #[test]
+    fn windows_utf16_log_cannot_hide_lost_events() {
+        let raw = "Started recording.\n[ETW Status] EventsLost=766887 BuffersLost=0, OverflowedPresents=0";
+        let mut wide = vec![0xff, 0xfe];
+        wide.extend(raw.encode_utf16().flat_map(u16::to_le_bytes));
+        let decoded = decode_console_log(&wide);
+        assert_eq!(decoded, raw);
+        assert!(trace_health(&decoded).is_err());
+        assert_eq!(decode_console_log(raw.as_bytes()), raw);
     }
     #[test]
     fn reject_overflow_or_lost_events_even_if_csv_omits_them() {
