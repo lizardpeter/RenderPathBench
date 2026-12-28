@@ -1,0 +1,32 @@
+name: Rust build and tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-analysis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: cargo test --locked
+      - run: cargo run --locked -- --help
+      - run: sha256sum -c shaders/SHA256SUMS
+  windows-native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: .\target\release\renderpathbench.exe --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RenderPathBench-Windows-x64
+          path: |
+            target/release/renderpathbench.exe
+            README.md
+          if-no-files-found: error

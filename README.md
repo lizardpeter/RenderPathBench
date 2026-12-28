@@ -1,1 +1,81 @@
 # RenderPathBench
+
+**Native Windows D3D12 vs. Vulkan benchmarking, built in Rust.**
+
+RenderPathBench measures the rendering and presentation paths independently on the same machine. It does not use a cross-API rendering abstraction. The goal is to distinguish CPU submission, GPU work, queueing, compositor behavior and approximate software-visible display latency rather than assume a winner from the API name.
+
+## Status
+
+The initial implementation contains direct D3D12 and Ash/Vulkan rendering backends, shared presentation/graphics workloads, HDR10/scRGB/SDR format selection, deterministic randomized application-message markers, adapter matching by LUID, a balanced automated A/B runner and CSV/JSON/HTML reporting. Both Windows backends are cross-type-checked; CPU analysis tests can run on Linux. **Actual Windows GPU execution, HDR behavior and latency figures remain to be measured.** No illustrative numbers are presented as results.
+
+## Quick start (Windows)
+
+Use stable Rust (the manifest requires Rust 1.85 or newer), the Windows MSVC toolchain and the Vulkan driver installed for your GPU.
+
+```powershell
+cargo build --release --locked
+.\target\release\renderpathbench.exe adapters
+.\target\release\renderpathbench.exe matrix --out results\sdr-clear --color sdr --present fifo --workload clear --repeats 3
+```
+
+For ETW display timing, obtain the official [PresentMon console executable](https://github.com/GameTechDev/PresentMon/releases) and give its local path:
+
+```powershell
+.\target\release\renderpathbench.exe matrix --out results\hdr-clear --color hdr10 --present fifo --workload clear --repeats 3 --presentmon C:\Tools\PresentMon.exe
+.\target\release\renderpathbench.exe matrix --out results\hdr-fill --color hdr10 --present immediate --workload fill --draw-calls 16 --repeats 3 --presentmon C:\Tools\PresentMon.exe
+.\target\release\renderpathbench.exe matrix --out results\hdr-draws --color hdr10 --present immediate --workload draws --draw-calls 4096 --repeats 3 --presentmon C:\Tools\PresentMon.exe
+```
+
+**Enable HDR on the Windows display first** for HDR10 or scRGB. If the requested exact format, color space, present mode, Vulkan feature or swapchain count is unavailable, the run refuses instead of silently falling back. The current primary desktop monitor is the target; put the intended HDR display on the primary monitor. Borderless uses its physical size; windowed uses the requested client dimensions. Optionally select an adapter by LUID using `--adapter`. A hybrid render/output configuration is recorded explicitly. Independent flip is an observed result, not a promise.
+
+Use fresh output directories. Push Escape or close the window to abort the run (never considered a completed sample). The benchmark keeps screen-wide marker changes low contrast by design, but anyone sensitive to repeated visual changes should not watch the test. It does not change OS HDR, VRR, display modes, drivers or global power settings.
+
+## Native workload comparison
+
+| Workload | What it does |
+| --- | --- |
+| `clear` | One color attachment clear, one submit/present. Presentation-path floor, not a full game. |
+| `draws` | Clear plus configurable fullscreen triangle draws clipped to a 32×32 region, stressing CPU submission. |
+| `fill` | Clear plus configurable alpha-blended fullscreen draws, leaving a small marker strip. |
+| Shader | Single HLSL source, offline compiled by the same pinned DXC compiler to DXIL and SPIR-V. No runtime shader compilation. |
+
+Both renderers use the matching exact swapchain image format, identical shader source, sample count 1, identical draw counts and scissor dimensions. They use platform-native synchronization and queue APIs. Match in-flight GPU work at the application level; DXGI and Vulkan presentation queue policies are not inherently equivalent. `--strict-buffers` rejects image-count overrides, and the default matrix uses this strict mode. `--allow-different-buffers` is an explicit exploratory mode and the report flags the difference.
+
+### Single run and capture
+
+```powershell
+.\target\release\renderpathbench.exe run --api dx12 --color scrgb --present fifo --window borderless --buffers 3 --frames-in-flight 1 --seconds 60 --out results\single
+.\target\release\renderpathbench.exe analyze --run results\single
+```
+
+For D3D12, `--waitable` is a separate DXGI-only experiment; it sets maximum frame latency to the requested frame permits and waits on the native frame-latency object before latching. Do not mix this with the default matched test. For Vulkan, `--present mailbox` is standalone only, since DXGI does not provide the same contract.
+
+The matrix alternates D3D12/Vulkan and Vulkan/D3D12 pairs. Every pair shares a deterministic trigger schedule seed, configuration, monitor, adapter, and workload. Each child runs in its own process and saves its own raw data. The matrix rejects monitor/adapter/HDR/depth/nominal refresh/resolution/queue count mismatches. FPS caps use a CPU deadline, not a vendor low-latency integration. For full runs, stabilize thermals and repeat pairs; compare per-run distributions rather than pooling frames blindly.
+
+## Results and interpretation
+
+* `frames.csv`: raw QPC frame start, input-latch, submit, present call/return, deterministic trigger ID/send/receive timestamps and visible marker code. No per-frame file writes during measurement.
+* `metadata.json`: run parameters, adapter LUID, output-owning adapter LUID, actual swapchain format/color space, monitor name/nominal refresh/depth, actual image count, queue policy, PID, QPC frequency and completion status.
+* `*.presentmon.csv`: actual ETW presentation events from official PresentMon. Use console version supporting `--v1_metrics --qpc_time`. The matrix filters by process; capture is never silently fabricated.
+* `summary.json`: FPS, frame time mean/P50/P95/P99/P99.9, present call timing, synthetic trigger-to-latch / present call and optional reported-display metrics.
+* `comparison.csv`, `comparison.json`, `comparison.html`: raw per-run summary, actual present-mode distribution, dropped frames and display correlation coverage. `system.txt` records OS and display driver inventory.
+
+### The latency boundary
+
+The synthetic event is posted directly to the benchmark's own window, not injected globally with SendInput. It measures **application-message-to-observed-presentation**, not physical mouse-to-photon or USB polling latency. A low-contrast marker changes on the corresponding rendered frame. ETW PresentMon is the primary software observation. Its Vulkan event may begin at a different layer of the presentation stack than DXGI; do not compare its relative latency blindly across APIs.
+
+The analyzer associates an ETW row to an app present only when one row falls inside that app call interval (or a 2 ms post-return allowance) and the row cannot belong to another frame. Ambiguous matches are counted and excluded. Trigger-to-reported-display is an **estimate**, not actual pixel scanout; high FPS can produce few or zero unambiguous samples. Compare match coverage; never promote a sparse estimate to a conclusion. Desktop duplication and a physical photodiode/camera are independent future verification methods. The results cannot establish actual display panel response.
+
+## Roadmap / deliberately not claimed
+
+- Explicit Vulkan/D3D12 external-memory and external-semaphore interop presentation path; driver-managed DXGI layered setting tested as a separately recorded configuration.
+- Automated VRR/overlay and exclusive-fullscreen test fixtures with readback of actual mode; native vendor latency APIs, GPU timestamp query diagnostics, low-latency pulse runner.
+- Desktop Duplication pixel/frame-marker verification (with non-capture controls), richer equivalent scene/compute workloads and cold/warm pipeline-hitch tests.
+- Native hardware runs and confidence intervals across GPUs, displays, driver versions and Windows builds. The built-in benchmark does not establish which API is universally faster.
+
+## References
+
+- [Microsoft DXGI Flip Model](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/for-best-performance--use-dxgi-flip-model)
+- [Khronos Vulkan WSI](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html)
+- [PresentMon console metrics](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md)
+- [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)

@@ -1,0 +1,7 @@
+/target/
+/results/
+/Results/
+/out/
+*.etl
+*.presentmon.csv
+*.presentmon.log

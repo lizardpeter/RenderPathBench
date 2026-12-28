@@ -1,0 +1,312 @@
+//! Repeatable matched A/B runs. Operating-system settings are never changed.
+use anyhow::{Context, Result, ensure};
+use clap::Args;
+use renderpathbench::{Api, Color, Config, Metadata, Present, SdrFormat, WindowMode, Workload};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[derive(Args, Debug)]
+pub struct Matrix {
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Path to the official PresentMon console executable. Omit for application timestamps only.
+    #[arg(long)]
+    pub presentmon: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "sdr")]
+    pub color: Color,
+    #[arg(long, value_enum, default_value = "bgra8")]
+    pub sdr_format: SdrFormat,
+    #[arg(long, value_enum, default_value = "fifo")]
+    pub present: Present,
+    #[arg(long, value_enum, default_value = "borderless")]
+    pub window: WindowMode,
+    #[arg(long, default_value_t = 1280)]
+    pub width: u32,
+    #[arg(long, default_value_t = 720)]
+    pub height: u32,
+    #[arg(long, default_value_t = 3)]
+    pub buffers: u32,
+    #[arg(long, default_value_t = 1)]
+    pub frames_in_flight: u32,
+    #[arg(long, default_value_t = 10)]
+    pub warmup_seconds: u32,
+    #[arg(long, default_value_t = 60)]
+    pub seconds: u32,
+    /// Pairs per matrix. API order alternates to balance thermal/order effects.
+    #[arg(long, default_value_t = 3)]
+    pub repeats: u32,
+    #[arg(long, default_value_t = 0)]
+    pub cap: u32,
+    #[arg(long, value_enum, default_value = "clear")]
+    pub workload: Workload,
+    #[arg(long, default_value_t = 64)]
+    pub draw_calls: u32,
+    #[arg(long, default_value_t = 12345)]
+    pub seed: u64,
+    #[arg(long)]
+    pub adapter: Option<String>,
+    /// Allow unequal actual swapchain buffer counts, clearly flagged as incomparable.
+    #[arg(long)]
+    pub allow_different_buffers: bool,
+}
+#[derive(Serialize)]
+struct Row {
+    run: String,
+    api: Api,
+    pair: u32,
+    order: u32,
+    fps: f64,
+    frame_p95_ms: f64,
+    frame_p99_ms: f64,
+    trigger_to_present_p50_ms: Option<f64>,
+    pm_display_p50_ms: Option<f64>,
+    pm_gpu_active_p50_ms: Option<f64>,
+    pm_gpu_active_p95_ms: Option<f64>,
+    pm_display_p95_ms: Option<f64>,
+    pm_trigger_p50_ms: Option<f64>,
+    pm_trigger_samples: Option<u64>,
+    pm_matched_frames: Option<u64>,
+    pm_rows: Option<u64>,
+    present_modes: String,
+}
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+fn num(j: &Value, ptr: &str) -> Option<f64> {
+    j.pointer(ptr).and_then(Value::as_f64)
+}
+fn req(j: &Value, ptr: &str) -> Result<f64> {
+    num(j, ptr).ok_or_else(|| anyhow::anyhow!("missing {ptr}"))
+}
+fn pathstr(p: &Path) -> Result<&str> {
+    p.to_str().context("path is not UTF-8")
+}
+fn wait_capture(child: &mut std::process::Child) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "PresentMon capture failed: {status}");
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!(
+                "PresentMon did not finalize after target exit (raw CSV may be incomplete)"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+fn compare(meta: &Metadata, other: &Metadata, allow_buffers: bool) -> Result<()> {
+    let a = &meta.actual;
+    let b = &other.actual;
+    ensure!(
+        a.adapter_luid == b.adapter_luid,
+        "different render adapter LUID"
+    );
+    ensure!(
+        a.output == b.output && a.output_adapter_luid == b.output_adapter_luid,
+        "different monitor/output adapter"
+    );
+    ensure!(
+        a.output_color_space == b.output_color_space
+            && a.desktop_bits_per_color == b.desktop_bits_per_color
+            && a.nominal_refresh_hz == b.nominal_refresh_hz,
+        "desktop HDR/depth/refresh changed between runs"
+    );
+    ensure!(
+        a.width == b.width && a.height == b.height,
+        "different swapchain dimensions"
+    );
+    ensure!(
+        allow_buffers || a.buffer_count == b.buffer_count,
+        "different actual swapchain image counts"
+    );
+    ensure!(
+        a.frames_in_flight == b.frames_in_flight,
+        "different frame permit counts"
+    );
+    ensure!(
+        a.present_request == b.present_request && !a.waitable && !b.waitable,
+        "different presentation policy"
+    );
+    Ok(())
+}
+pub fn run(m: Matrix) -> Result<()> {
+    ensure!(cfg!(windows), "matrix requires Windows");
+    ensure!((1..=20).contains(&m.repeats), "repeats must be 1..20");
+    ensure!(
+        m.present != Present::Mailbox,
+        "mailbox not matched by a DX12 contract"
+    );
+    if let Some(p) = &m.presentmon {
+        ensure!(p.is_file(), "PresentMon executable not found");
+    }
+    ensure!(
+        m.presentmon.is_none() || m.warmup_seconds >= 5,
+        "PresentMon runs need at least 5s warmup to initialize capture"
+    );
+    ensure!(!m.out.exists(), "matrix output exists");
+    fs::create_dir_all(&m.out)?;
+    let exe = std::env::current_exe()?;
+    // Driver and OS facts are metadata only; no settings or global state changed.
+    if let Ok(out)=Command::new("powershell.exe").args(["-NoProfile","-Command","Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,PNPDeviceID | ConvertTo-Json -Compress; Get-CimInstance Win32_OperatingSystem | Select-Object Caption,BuildNumber,Version | ConvertTo-Json -Compress"]).output(){
+        fs::write(m.out.join("system.txt"),out.stdout)?;
+    }
+    let mut rows = Vec::new();
+    let mut previous: Option<Metadata> = None;
+    let mut same_buffers = true;
+    for pair in 1..=m.repeats {
+        let apis = if pair % 2 == 1 {
+            [Api::Dx12, Api::Vulkan]
+        } else {
+            [Api::Vulkan, Api::Dx12]
+        };
+        for (order, api) in apis.into_iter().enumerate() {
+            let label = if api == Api::Dx12 { "dx12" } else { "vulkan" };
+            let stem = format!("pair-{pair:02}-{}-{label}", order + 1);
+            let out = m.out.join(&stem);
+            let cfg = Config {
+                api,
+                color: m.color,
+                sdr_format: m.sdr_format,
+                present: m.present,
+                window: m.window,
+                width: m.width,
+                height: m.height,
+                buffers: m.buffers,
+                frames_in_flight: m.frames_in_flight,
+                warmup_seconds: m.warmup_seconds,
+                seconds: m.seconds,
+                cap: m.cap,
+                workload: m.workload,
+                draw_calls: m.draw_calls,
+                seed: m.seed.wrapping_add(pair as u64),
+                adapter: m.adapter.clone(),
+                strict_buffers: !m.allow_different_buffers,
+                waitable: false,
+                out: out.clone(),
+            };
+            cfg.validate()?;
+            let config_path = m.out.join(format!("{stem}.config.json"));
+            fs::write(&config_path, serde_json::to_string_pretty(&cfg)?)?;
+            println!("Running pair {pair}, {label}");
+            let mut game = Command::new(&exe)
+                .arg("run-config")
+                .arg("--config")
+                .arg(&config_path)
+                .spawn()?;
+            let pm_csv = m.out.join(format!("{stem}.presentmon.csv"));
+            let mut pm_child = if let Some(path) = &m.presentmon {
+                let log = fs::File::create(m.out.join(format!("{stem}.presentmon.log")))?;
+                let err = log.try_clone()?;
+                let launched = Command::new(path)
+                    .args([
+                        "--process_id",
+                        &game.id().to_string(),
+                        "--v1_metrics",
+                        "--qpc_time",
+                        "--terminate_on_proc_exit",
+                        "--no_console_stats",
+                        "--session_name",
+                        &format!("RenderPathBench-{}", game.id()),
+                        "--track_etw_status",
+                        "--output_file",
+                        pathstr(&pm_csv)?,
+                    ])
+                    .stdout(Stdio::from(log))
+                    .stderr(Stdio::from(err))
+                    .spawn();
+                match launched {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        let _ = game.kill();
+                        let _ = game.wait();
+                        return Err(e.into());
+                    }
+                }
+            } else {
+                None
+            };
+            let status = game.wait()?;
+            if let Some(mut pm) = pm_child.take() {
+                wait_capture(&mut pm)?;
+            }
+            ensure!(status.success(), "benchmark child failed: {stem}: {status}");
+            super::analysis::analyze(&out, m.presentmon.as_ref().map(|_| pm_csv.as_path()))?;
+            let meta: Metadata =
+                serde_json::from_reader(fs::File::open(out.join("metadata.json"))?)?;
+            if let Some(p) = &previous {
+                compare(p, &meta, m.allow_different_buffers)?;
+                same_buffers &= p.actual.buffer_count == meta.actual.buffer_count;
+            }
+            previous = Some(meta);
+            let j: Value = serde_json::from_reader(fs::File::open(out.join("summary.json"))?)?;
+            rows.push(Row {
+                run: stem,
+                api,
+                pair,
+                order: order as u32,
+                fps: req(&j, "/fps")?,
+                frame_p95_ms: req(&j, "/frame_time_ms/p95")?,
+                frame_p99_ms: req(&j, "/frame_time_ms/p99")?,
+                trigger_to_present_p50_ms: num(&j, "/trigger_to_present_call_ms/p50"),
+                pm_display_p50_ms: num(&j, "/presentmon/present_to_reported_display_ms/p50"),
+                pm_gpu_active_p50_ms: num(&j, "/presentmon/gpu_active_reported_ms/p50"),
+                pm_gpu_active_p95_ms: num(&j, "/presentmon/gpu_active_reported_ms/p95"),
+                pm_display_p95_ms: num(&j, "/presentmon/present_to_reported_display_ms/p95"),
+                pm_trigger_p50_ms: num(
+                    &j,
+                    "/presentmon/trigger_to_reported_display_estimate_ms/p50",
+                ),
+                pm_trigger_samples: j
+                    .pointer("/presentmon/trigger_samples")
+                    .and_then(Value::as_u64),
+                pm_matched_frames: j.pointer("/presentmon/matched").and_then(Value::as_u64),
+                pm_rows: j.pointer("/presentmon/rows").and_then(Value::as_u64),
+                present_modes: j
+                    .pointer("/presentmon/modes")
+                    .map(|x| x.to_string())
+                    .unwrap_or("not measured".into()),
+            });
+        }
+    }
+    let output = serde_json::json!({"schema":1,"equal_buffer_counts":same_buffers,"rows":rows,"note":"Per-run metrics, no cross-API winner inferred. Inspect present modes and trigger matching coverage. Physical display latency is unmeasured."});
+    fs::write(
+        m.out.join("comparison.json"),
+        serde_json::to_string_pretty(&output)?,
+    )?;
+    let mut csv = csv::Writer::from_path(m.out.join("comparison.csv"))?;
+    for row in &rows {
+        csv.serialize(row)?;
+    }
+    csv.flush()?;
+    fn fmt_opt(x: Option<f64>) -> String {
+        x.map(|x| format!("{x:.3}")).unwrap_or("n/a".into())
+    }
+    let mut html = String::from(
+        "<!doctype html><meta charset=utf-8><title>RenderPathBench</title><style>body{font:15px system-ui;background:#10141c;color:#e8eef9;max-width:1400px;margin:40px auto;padding:24px}h1{font-size:40px}table{border-collapse:collapse;width:100%;background:#18212f}td,th{padding:12px;text-align:right;border-bottom:1px solid #344259}td:first-child,th:first-child{text-align:left}code{color:#b0e5ff}p{line-height:1.5}th{color:#b0e5ff}</style><h1>RenderPathBench</h1><p>Matched independent native APIs. Software observations only; no physical click-to-photon claim. Actual presentation modes may differ, even with matched requests.</p>",
+    );
+    if !same_buffers {
+        html.push_str("<p><strong>Not strictly comparable: unequal actual swapchain image counts.</strong></p>");
+    }
+    html.push_str("<table><thead><tr><th>Run</th><th>API</th><th>FPS</th><th>Frame P95 ms</th><th>Frame P99 ms</th><th>App trigger → Present P50 ms</th><th>PM Present → Display P50 ms</th><th>PM Present → Display P95 ms</th><th>PM trigger → Display estimate P50 ms</th><th>Matched events</th><th>Matched frames / rows</th><th>Presentation modes</th></tr></thead><tbody>");
+    for r in &rows {
+        html.push_str(&format!("<tr><td><code>{}</code></td><td>{:?}</td><td>{:.1}</td><td>{:.3}</td><td>{:.3}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} / {}</td><td>{}</td></tr>",
+        esc(&r.run),r.api,r.fps,r.frame_p95_ms,r.frame_p99_ms,fmt_opt(r.trigger_to_present_p50_ms),fmt_opt(r.pm_display_p50_ms),fmt_opt(r.pm_display_p95_ms),fmt_opt(r.pm_trigger_p50_ms),r.pm_trigger_samples.map(|x|x.to_string()).unwrap_or("n/a".into()),r.pm_matched_frames.map(|x|x.to_string()).unwrap_or("n/a".into()),r.pm_rows.map(|x|x.to_string()).unwrap_or("n/a".into()),esc(&r.present_modes)));
+    }
+    html.push_str("</tbody></table><p>Raw frame logs, metadata and PresentMon CSV are retained beside this report. Do not infer a universal API advantage from one machine or presentation configuration.</p>");
+    fs::write(m.out.join("comparison.html"), html)?;
+    println!("Reports: {}", m.out.display());
+    Ok(())
+}
