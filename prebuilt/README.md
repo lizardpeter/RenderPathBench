@@ -1,13 +1,13 @@
 # Windows x64 prebuilt benchmark
 
-- Source commit: [4d65c542783cde708948a353deaf48a41cf12a07](https://github.com/lizardpeter/RenderPathBench/commit/4d65c542783cde708948a353deaf48a41cf12a07)
+- Source commit: [b3dee8a2a1dd7e46c17f4f57f215d180944393fa](https://github.com/lizardpeter/RenderPathBench/commit/b3dee8a2a1dd7e46c17f4f57f215d180944393fa)
 - Target: `x86_64-pc-windows-gnu`
 - Rust: 1.101.0 (2026-12-22); release profile, ThinLTO.
 - Cross-linked with rust-lld and verified Debian MinGW import/static runtime libraries.
 - PE32+ x86-64 console executable, ASLR/NX flags present, no external GCC runtime DLL imports. Vulkan is loaded from the installed Windows GPU driver.
-- SHA-256: `93300cd4570df5f4dad7e37611c7ea4bc969a8e2ebcc5c7da09d950b7bace295`.
+- SHA-256: `0d6987bac95f5f0c1128044d031108102a1adaabe1142b1ae3f63ef9a16d8fdf`.
 
-**Build verified; GPU runtime not yet validated.** This binary was cross-compiled, not executed on a Windows GPU. The explicit DXGI-copy interop path is experimental. Windows-hosted CI is a separate build check; neither suggests measured GPU latency absent a hardware run.
+**Build verified; revised timed ETW capture awaits Windows validation.** The previous build completed native SDR D3D12 and Vulkan rendering and D3D12 HDR10 rendering; capture termination failed. This revision uses timed capture, rejects event loss, and passes seven Rust tests. The explicit DXGI-copy interop path remains experimental.
 
 Download [renderpathbench.exe](renderpathbench.exe) and run:
 

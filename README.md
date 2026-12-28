@@ -6,11 +6,11 @@ RenderPathBench measures the rendering and presentation paths independently on t
 
 ## Status
 
-The initial implementation contains direct D3D12 and Ash/Vulkan rendering backends, an experimental explicit Vulkan-to-D3D12-copy-to-DXGI presentation path, shared presentation/graphics workloads, HDR10/scRGB/SDR format selection, deterministic randomized application-message markers, adapter matching by LUID, a balanced automated A/B runner and CSV/JSON/HTML reporting. Both Windows backends are cross-type-checked; CPU analysis tests can run on Linux. **Actual Windows GPU execution, HDR behavior and latency figures remain to be measured.** No illustrative numbers are presented as results.
+The initial implementation contains direct D3D12 and Ash/Vulkan rendering backends, an experimental explicit Vulkan-to-D3D12-copy-to-DXGI presentation path, shared presentation/graphics workloads, HDR10/scRGB/SDR format selection, deterministic randomized application-message markers, adapter matching by LUID, a balanced automated A/B runner and CSV/JSON/HTML reporting. Both Windows backends are cross-type-checked; CPU analysis tests can run on Linux. **Native Windows SDR rendering and D3D12 HDR10 rendering have been exercised. HDR Vulkan, ETW display timing and the experimental interop path remain unverified.** No illustrative numbers are presented as results.
 
 ## Quick start (Windows)
 
-[Download the cross-built Windows x64 executable](prebuilt/renderpathbench.exe) ([build identity and SHA-256](prebuilt/README.md)). No external Rust installation is needed to run the prebuilt executable. A native GPU test remains pending.
+[Download the cross-built Windows x64 executable](prebuilt/renderpathbench.exe) ([build identity and SHA-256](prebuilt/README.md)). No external Rust installation is needed to run the prebuilt executable. The revised timed ETW capture remains to be tested on Windows.
 
 Use stable Rust (the manifest requires Rust 1.85 or newer), the Windows MSVC toolchain and the Vulkan driver installed for your GPU.
 
