@@ -248,6 +248,14 @@ pub fn analyze(run: &Path, pm: Option<&Path>) -> Result<()> {
             !rows.is_empty(),
             "PresentMon had no rows for this PID/recorded time span"
         );
+        // Timed captures must span the measured interval rather than silently
+        // summarize a truncated recording. Allow two frame intervals or 250 ms
+        // for boundary events, whichever is longer.
+        let tolerance_ms = (2.0 * intervals.iter().copied().fold(0.0_f64, f64::max)).max(250.0);
+        let first_gap = qpc_ms(rows[0].qpc - f[0].present_start_qpc, freq);
+        let last_gap = qpc_ms(f.last().unwrap().present_start_qpc - rows.last().unwrap().qpc, freq);
+        ensure!(first_gap <= tolerance_ms && last_gap <= tolerance_ms,
+            "PresentMon capture did not span the measurement (start gap {first_gap:.2} ms, end gap {last_gap:.2} ms)");
         let chains: BTreeSet<_> = rows.iter().map(|x| x.swapchain.as_str()).collect();
         ensure!(
             chains.len() == 1,

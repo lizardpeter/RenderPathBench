@@ -60,7 +60,7 @@ The matrix alternates D3D12/Vulkan and Vulkan/D3D12 pairs. Every pair shares a d
 
 * `frames.csv`: raw QPC frame start, input-latch, submit, present call/return, deterministic trigger ID/send/receive timestamps and visible marker code. No per-frame file writes during measurement.
 * `metadata.json`: run parameters, adapter LUID, output-owning adapter LUID, actual swapchain format/color space, monitor name/nominal refresh/depth, actual image count, queue policy, PID, QPC frequency and completion status.
-* `*.presentmon.csv`: actual ETW presentation events from official PresentMon. Use console version supporting `--v1_metrics --qpc_time`. The matrix filters by process; capture is never silently fabricated.
+* `*.presentmon.csv`: actual ETW presentation events from official PresentMon. Use console version supporting `--v1_metrics --qpc_time`. The matrix filters by process, uses a fixed-duration capture with a post-render tail, and rejects trace loss or truncated recordings. Run the console as administrator for real-time ETW capture; uncapped high-FPS captures can overwhelm PresentMon even on otherwise healthy systems. Start with `--cap 240` for display-timing comparisons and keep uncapped throughput runs separate.
 * `summary.json`: FPS, frame time mean/P50/P95/P99/P99.9, present call timing, synthetic trigger-to-latch / present call and optional reported-display metrics.
 * `comparison.csv`, `comparison.json`, `comparison.html`: raw per-run summary, actual present-mode distribution, dropped frames and display correlation coverage. `system.txt` records OS and display driver inventory.
 

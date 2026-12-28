@@ -95,18 +95,43 @@ fn req(j: &Value, ptr: &str) -> Result<f64> {
 fn pathstr(p: &Path) -> Result<&str> {
     p.to_str().context("path is not UTF-8")
 }
-fn wait_capture(child: &mut std::process::Child) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+// PresentMon can fail to notice a PID's exit (especially if the target was
+// already alive before ETW startup). A fixed capture window avoids relying on
+// that heuristic. The tail allows the last presents to settle.
+fn capture_seconds(warmup: u32, measured: u32) -> u32 {
+    warmup + measured + 10
+}
+fn trace_health(log: &str) -> Result<()> {
+    for token in log.split(|c: char| c.is_whitespace() || c == ',' || c == ']') {
+        if let Some((key, value)) = token.split_once('=') {
+            if matches!(key, "EventsLost" | "BuffersLost" | "OverflowedPresents")
+                && value.parse::<u64>().is_ok_and(|n| n > 0)
+            {
+                anyhow::bail!("PresentMon capture lost events: {token}; reduce capture FPS or workload");
+            }
+        }
+    }
+    Ok(())
+}
+fn wait_capture(child: &mut std::process::Child, log_path: &Path, exe: &Path, session: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "PresentMon capture failed: {status}");
+            let log = fs::read_to_string(log_path).unwrap_or_default();
+            ensure!(status.success(), "PresentMon capture failed: {status}\n{log}");
+            trace_health(&log)?;
             return Ok(());
         }
         if Instant::now() >= deadline {
             child.kill()?;
             child.wait()?;
+            // Only clean up the unique session created for this run.
+            let _ = Command::new(exe)
+                .args(["--terminate_existing_session", "--session_name", session])
+                .output();
             anyhow::bail!(
-                "PresentMon did not finalize after target exit (raw CSV may be incomplete)"
+                "PresentMon timed capture did not finalize; inspect {} (raw CSV may be incomplete)",
+                log_path.display()
             );
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -228,8 +253,13 @@ pub fn run(m: Matrix) -> Result<()> {
                 .arg(&config_path)
                 .spawn()?;
             let pm_csv = m.out.join(format!("{stem}.presentmon.csv"));
+            let pm_log = m.out.join(format!("{stem}.presentmon.log"));
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?.as_millis();
+            let pm_session = format!("RenderPathBench-{}-{}-{nonce}", std::process::id(), game.id());
+            let duration = capture_seconds(m.warmup_seconds, m.seconds).to_string();
             let mut pm_child = if let Some(path) = &m.presentmon {
-                let log = fs::File::create(m.out.join(format!("{stem}.presentmon.log")))?;
+                let log = fs::File::create(&pm_log)?;
                 let err = log.try_clone()?;
                 let launched = Command::new(path)
                     .args([
@@ -237,10 +267,14 @@ pub fn run(m: Matrix) -> Result<()> {
                         &game.id().to_string(),
                         "--v1_metrics",
                         "--qpc_time",
-                        "--terminate_on_proc_exit",
+                        "--timed",
+                        &duration,
+                        "--terminate_after_timed",
+                        "--set_circular_buffer_size",
+                        "65536",
                         "--no_console_stats",
                         "--session_name",
-                        &format!("RenderPathBench-{}", game.id()),
+                        &pm_session,
                         "--track_etw_status",
                         "--output_file",
                         pathstr(&pm_csv)?,
@@ -261,7 +295,7 @@ pub fn run(m: Matrix) -> Result<()> {
             };
             let status = game.wait()?;
             if let Some(mut pm) = pm_child.take() {
-                wait_capture(&mut pm)?;
+                wait_capture(&mut pm, &pm_log, m.presentmon.as_deref().unwrap(), &pm_session)?;
             }
             ensure!(status.success(), "benchmark child failed: {stem}: {status}");
             super::analysis::analyze(&out, m.presentmon.as_ref().map(|_| pm_csv.as_path()))?;
@@ -330,4 +364,23 @@ pub fn run(m: Matrix) -> Result<()> {
     fs::write(m.out.join("comparison.html"), html)?;
     println!("Reports: {}", m.out.display());
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn timed_capture_includes_warmup_and_tail() {
+        assert_eq!(capture_seconds(5, 15), 30);
+        assert_eq!(capture_seconds(120, 600), 730);
+    }
+    #[test]
+    fn reject_overflow_or_lost_events_even_if_csv_omits_them() {
+        let healthy = "[ETW Status] BufferFillPct=3.1% EventsLost=0 BuffersLost=0, OverflowedPresents=0";
+        assert!(trace_health(healthy).is_ok());
+        assert!(trace_health(&format!("{healthy}\n[ETW Status] EventsLost=0 BuffersLost=0, OverflowedPresents=6750")).is_err());
+        assert!(trace_health("EventsLost=1").is_err());
+        assert!(trace_health("BuffersLost=1").is_err());
+    }
 }
