@@ -71,6 +71,10 @@ pub struct Matrix {
     /// Independently decode frame markers in Desktop Duplication.
     #[arg(long)]
     pub pixel_capture: bool,
+    #[arg(long, value_enum, default_value="auto")]
+    pub capture_format: renderpathbench::CaptureFormat,
+    #[arg(long)]
+    pub marker_only: bool,
 }
 #[derive(Serialize)]
 struct Row {
@@ -353,6 +357,8 @@ pub fn run(m: Matrix) -> Result<()> {
                 waitable: m.dx12_waitable && api == Api::Dx12,
                 cursor_test: m.cursor_test,
                 pixel_capture: m.pixel_capture,
+                capture_format: m.capture_format,
+                marker_only:m.marker_only,
                 out: out.clone(),
             };
             cfg.validate()?;

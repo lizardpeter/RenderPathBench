@@ -39,6 +39,8 @@ pub struct Suite {
     /// Add independent marker capture to bounded-rate scenarios (may change presentation mode).
     #[arg(long)]
     pub pixel_capture: bool,
+    #[arg(long, value_enum, default_value="auto")]
+    pub capture_format:renderpathbench::CaptureFormat,
     /// Print the scenario plan and estimated minimum render time; do not run.
     #[arg(long)]
     pub plan_only: bool,
@@ -211,7 +213,7 @@ pub fn run(s:Suite)->Result<()>{
             window:c.window,width:1280,height:720,buffers:c.buffers,frames_in_flight:c.slots,warmup_seconds:s.warmup_seconds,
             seconds:s.seconds,repeats:s.repeats,include_interop:c.interop,cap:c.cap,workload:c.workload,draw_calls:c.draw_calls,
             seed:12345,adapter:s.adapter.clone(),driver_present_label:s.driver_present_label.clone(),allow_different_buffers:false,
-            dx12_waitable:c.dx12_waitable,allow_capture_failure:true,cursor_test:c.cursor_test,pixel_capture:c.pixel_capture};
+            dx12_waitable:c.dx12_waitable,allow_capture_failure:true,cursor_test:c.cursor_test,pixel_capture:c.pixel_capture,capture_format:s.capture_format,marker_only:false};
         let result=match crate::matrix::run(cfg) {
             Ok(())=>{
                 let comparison:Value=serde_json::from_reader(fs::File::open(out.join("comparison.json"))?).context("case report")?;
@@ -233,7 +235,7 @@ pub fn run(s:Suite)->Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn args()->Suite{Suite{out:"unused".into(),profile:Profile::Quick,colors:vec![Color::Hdr10],seconds:10,warmup_seconds:5,repeats:2,display_cap:240,presentmon:None,adapter:None,driver_present_label:"test".into(),include_interop:false,pixel_capture:false,plan_only:true}}
+    fn args()->Suite{Suite{out:"unused".into(),profile:Profile::Quick,colors:vec![Color::Hdr10],seconds:10,warmup_seconds:5,repeats:2,display_cap:240,presentmon:None,adapter:None,driver_present_label:"test".into(),include_interop:false,pixel_capture:false,capture_format:renderpathbench::CaptureFormat::Auto,plan_only:true}}
     #[test] fn focused_profiles_have_three_cases(){let mut s=args();s.profile=Profile::Queue;assert!(plan(&s).iter().all(|c|c.cap==0));assert_eq!(plan(&s).len(),3);s.profile=Profile::Presentation;assert!(plan(&s).iter().all(|c|c.cap==240));assert_eq!(plan(&s).len(),3);}
     #[test] fn cursor_plan_uses_capture_controls(){let mut s=args();s.profile=Profile::Cursor;let p=plan(&s);assert_eq!(p.len(),5);assert!(p.iter().all(|c|c.cursor_test&&c.cap>0));assert_eq!(p.iter().filter(|c|c.pixel_capture).count(),4);}
     #[test] fn quick_covers_depth_workload_and_presentation(){let p=plan(&args());assert_eq!(p.len(),8);assert!((1..=3).all(|n|p.iter().any(|c|c.slots==n&&c.cap==0&&c.workload==Workload::Clear)));assert!(p.iter().any(|c|c.workload==Workload::Fill));assert!(p.iter().any(|c|c.workload==Workload::Draws));assert!(p.iter().any(|c|c.dx12_waitable&&c.cap==240));}

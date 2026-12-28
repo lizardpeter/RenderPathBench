@@ -26,6 +26,11 @@ enum Command {
         #[arg(long)]
         config: std::path::PathBuf,
     },
+    #[command(hide=true)]
+    DesktopCaptureWorker {
+        #[arg(long)]
+        config: std::path::PathBuf,
+    },
     /// List adapters and their LUID/output information (Windows only).
     Adapters,
     /// Summarize a completed run, optionally with a PresentMon 1.x QPC CSV.
@@ -44,6 +49,10 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Matrix(c) => matrix::run(c),
         Command::Suite(c) => suite::run(c),
+        Command::DesktopCaptureWorker { config } => {
+            #[cfg(windows)] { windows_bench::desktop_worker(&config) }
+            #[cfg(not(windows))] { let _ = config; anyhow::bail!("desktop capture requires Windows") }
+        }
         Command::Adapters => {
             #[cfg(windows)]
             {

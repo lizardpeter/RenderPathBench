@@ -1,11 +1,13 @@
 //! Optional observation of only our frame-ID strip via Desktop Duplication.
 //! Never save desktop images, and sample only while the benchmark is foreground.
 use anyhow::{Context,Result,ensure};
-use renderpathbench::{CapturedFrame,DesktopPixelFormat,MARKER_CELL,MARKER_CELLS,MARKER_WIDTH,MARKER_HEIGHT,decode_marker};
-use std::{path::Path, sync::{Arc,atomic::{AtomicBool,Ordering},mpsc}, thread, time::Duration};
-use windows::{core::Interface, Win32::{Foundation::{HWND,POINT,HMODULE},
+use renderpathbench::{CaptureFormat,CapturedFrame,DesktopPixelFormat,MARKER_CELL,MARKER_CELLS,MARKER_WIDTH,MARKER_HEIGHT,decode_marker};
+use serde::{Serialize,Deserialize};
+use std::{path::{Path,PathBuf},process::{Child,Command,Stdio},os::windows::process::CommandExt,thread,time::{Duration,Instant}};
+use windows::{core::Interface, Win32::{Foundation::{HWND,POINT,HMODULE,HANDLE,WAIT_TIMEOUT,CloseHandle},
     Graphics::{Direct3D::{D3D_DRIVER_TYPE_UNKNOWN},Direct3D11::*,Dxgi::*,Dxgi::Common::*},
-    UI::WindowsAndMessaging::{GetCursorPos,GetForegroundWindow}}};
+    System::Threading::{OpenProcess,PROCESS_SYNCHRONIZE,WaitForSingleObject,CREATE_NO_WINDOW},
+    UI::WindowsAndMessaging::{GetCursorPos,GetForegroundWindow,GetWindowThreadProcessId,GetClassNameW}}};
 
 pub struct CaptureData { frames:Vec<CapturedFrame>, invalid:u64, error:Option<String>, capture_api:Option<String>, advertised_format:Option<String>, texture_format:Option<String> }
 impl CaptureData {
@@ -23,29 +25,77 @@ impl CaptureData {
     }
     pub fn failed(error:String)->Self{Self{frames:vec![],invalid:0,error:Some(error),capture_api:None,advertised_format:None,texture_format:None}}
 }
-pub struct Capture { stop:Arc<AtomicBool>, thread:thread::JoinHandle<CaptureData> }
+#[derive(Serialize,Deserialize)]
+struct WorkerConfig {
+    parent_pid:u32, hwnd:usize, luid:String, display:String, width:u32,height:u32,
+    out:PathBuf, max_seconds:u32, capture_format:CaptureFormat,
+}
+// Separate OS process: driver fail-fast in observation no longer kills renderer.
+pub struct Capture { child:Child, out:PathBuf }
 impl Capture {
-    pub fn start(luid:String, display:String, hwnd:HWND, width:u32,height:u32)->Result<Self>{
+    pub fn start(luid:String, display:String, hwnd:HWND, width:u32,height:u32,out:&Path,max_seconds:u32,capture_format:CaptureFormat)->Result<Self>{
         ensure!(width>=MARKER_WIDTH && height>=MARKER_HEIGHT,"output too small for marker strip");
-        let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
-        let hwnd=hwnd.0 as usize;
-        let (ready_tx,ready_rx)=mpsc::sync_channel(1);
-        let thread=thread::Builder::new().name("desktop-observer".into()).spawn(move||{
-            match unsafe{Observer::new(&luid,&display,width,height)} {
-                Ok(observer)=>{let _=ready_tx.send(Ok(())); observer.run(hwnd,signal)}
-                Err(e)=>{let msg=format!("{e:#}");let _=ready_tx.send(Err(msg.clone()));CaptureData::failed(msg)}
+        let out=out.canonicalize()?;
+        let cfg=WorkerConfig{parent_pid:std::process::id(),hwnd:hwnd.0 as usize,luid,display,width,height,out:out.clone(),max_seconds,capture_format};
+        let path=out.join("desktop-worker.json");
+        std::fs::write(&path,serde_json::to_vec_pretty(&cfg)?)?;
+        let mut child=Command::new(std::env::current_exe()?)
+            .arg("desktop-capture-worker").arg("--config").arg(&path)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdout(Stdio::from(std::fs::File::create(out.join("desktop-worker.log"))?))
+            .stderr(Stdio::from(std::fs::File::create(out.join("desktop-worker.stderr.log"))?))
+            .spawn()?;
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop {
+            if let Some(status)=child.try_wait()?{
+                anyhow::bail!("desktop capture worker exited during startup: {status}; see desktop-worker logs")
             }
-        })?;
-        match ready_rx.recv_timeout(Duration::from_secs(10)){
-            Ok(Ok(()))=>Ok(Self{stop,thread}),
-            Ok(Err(e))=>{let _=thread.join();anyhow::bail!("{e}")},
-            Err(e)=>{stop.store(true,Ordering::Release);anyhow::bail!("desktop observation startup: {e}")},
+            if out.join("desktop-ready").exists(){
+                println!("Desktop capture worker ready ({capture_format:?}); separate process");
+                return Ok(Self{child,out})
+            }
+            if Instant::now()>=deadline{
+                let _=child.kill();let _=child.wait();
+                anyhow::bail!("desktop capture worker did not become ready; see desktop-worker logs")
+            }
+            thread::sleep(Duration::from_millis(30));
         }
     }
-    pub fn finish(self)->CaptureData{
-        self.stop.store(true,Ordering::Release);
-        self.thread.join().unwrap_or_else(|_|CaptureData::failed("observer thread panicked".into()))
+    pub fn finish(mut self)->Result<()>{
+        std::fs::write(self.out.join("desktop-stop"),b"stop")?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        loop{
+            if let Some(status)=self.child.try_wait()?{
+                if status.success()&&self.out.join("desktop-status.json").exists(){return Ok(())}
+                return CaptureData::failed(format!("desktop capture worker exited {status}; renderer results retained; see desktop-worker logs")).save(&self.out);
+            }
+            if Instant::now()>=deadline{
+                let _=self.child.kill();let _=self.child.wait();
+                return CaptureData::failed("desktop capture worker did not finalize; renderer results retained".into()).save(&self.out);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
+}
+pub fn worker(path:&Path)->Result<()>{
+    let c:WorkerConfig=serde_json::from_reader(std::fs::File::open(path)?)?;
+    let hwnd=HWND(c.hwnd as *mut _);
+    let parent=unsafe{
+        let mut pid=0;
+        GetWindowThreadProcessId(hwnd,Some(&mut pid));
+        let mut class=[0u16;64];
+        let n=GetClassNameW(hwnd,&mut class);
+        ensure!(pid==c.parent_pid&&n>0&&String::from_utf16_lossy(&class[..n as usize])=="RenderPathBench.Window","capture worker must target its parent benchmark window");
+        OpenProcess(PROCESS_SYNCHRONIZE,false,c.parent_pid)?
+    };
+    let work=(||->Result<()>{
+        let observer=unsafe{Observer::new(&c.luid,&c.display,c.width,c.height,c.capture_format)}?;
+        std::fs::write(c.out.join("desktop-ready"),b"ready")?;
+        let data=observer.run(c.hwnd,parent,&c.out.join("desktop-stop"),c.max_seconds);
+        data.save(&c.out)
+    })();
+    unsafe{let _=CloseHandle(parent);}
+    work
 }
 struct Observer{
     device:ID3D11Device,ctx:ID3D11DeviceContext,dup:IDXGIOutputDuplication,
@@ -54,7 +104,7 @@ struct Observer{
     left:i32,top:i32,width:u32,height:u32,
 }
 impl Observer {
-    unsafe fn new(luid:&str,display:&str,width:u32,height:u32)->Result<Self>{unsafe{
+    unsafe fn new(luid:&str,display:&str,width:u32,height:u32,requested:CaptureFormat)->Result<Self>{unsafe{
         let adapter=super::win::choose_adapter(Some(luid),luid)?;
         let mut output=None;
         for i in 0.. {
@@ -74,11 +124,16 @@ impl Observer {
         // Request native HDR formats first, always include BGRA8. Some
         // Windows/driver combinations expose a different resource format than
         // GetDesc advertises; inspect the actual acquired texture each time.
-        let formats=[DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R10G10B10A2_UNORM,
-            DXGI_FORMAT_R16G16B16A16_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM];
+        let formats:Vec<DXGI_FORMAT>=match requested{
+            CaptureFormat::Auto=>vec![DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R10G10B10A2_UNORM,DXGI_FORMAT_R16G16B16A16_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM],
+            CaptureFormat::Bgra8=>vec![DXGI_FORMAT_B8G8R8A8_UNORM],
+            CaptureFormat::Rgb10=>vec![DXGI_FORMAT_R10G10B10A2_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM],
+            CaptureFormat::Fp16=>vec![DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_B8G8R8A8_UNORM],
+        };
         let (dup,capture_api)=match output.cast::<IDXGIOutput5>().and_then(|o|o.DuplicateOutput1(&dev,0,&formats)){
             Ok(d)=>(d,"DuplicateOutput1".to_string()),
             Err(e)=>{
+                ensure!(requested==CaptureFormat::Auto,"requested format {requested:?} unavailable: {e}");
                 eprintln!("DuplicateOutput1 unavailable ({e}); trying DuplicateOutput");
                 (output.cast::<IDXGIOutput1>()?.DuplicateOutput(&dev).context("Desktop Duplication unavailable")?,"DuplicateOutput".to_string())
             }
@@ -89,11 +144,12 @@ impl Observer {
         Ok(Self{device:dev,ctx,dup,staging:None,capture_api,advertised_format,
             left:desc.DesktopCoordinates.left,top:desc.DesktopCoordinates.top,width,height})
     }}
-    fn run(mut self,hwnd:usize,stop:Arc<AtomicBool>)->CaptureData{
+    fn run(mut self,hwnd:usize,parent:HANDLE,stop:&Path,max_seconds:u32)->CaptureData{
         let mut data=CaptureData{frames:vec![],invalid:0,error:None,capture_api:Some(self.capture_api.clone()),advertised_format:Some(self.advertised_format.clone()),texture_format:None};
         let hwnd=HWND(hwnd as *mut _);
         let mut last_id=None;
-        while !stop.load(Ordering::Acquire){
+        let deadline=Instant::now()+Duration::from_secs(u64::from(max_seconds));
+        while Instant::now()<deadline && !stop.exists() && unsafe{WaitForSingleObject(parent,0)}==WAIT_TIMEOUT{
             match unsafe{self.observe(hwnd)}{
                 Ok(Observation::Valid(f))=>{if last_id!=Some(f.frame_id){last_id=Some(f.frame_id);data.frames.push(f);}},
                 Ok(Observation::Invalid)=>data.invalid+=1,

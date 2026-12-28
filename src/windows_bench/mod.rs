@@ -21,6 +21,7 @@ pub trait Backend {
     fn draw_present(&mut self, frame: u64, color: [f32; 4], overlay: Option<&renderpathbench::Overlay>) -> Result<Times>;
     fn finish(&mut self) -> Result<()>;
 }
+pub fn desktop_worker(config:&Path)->Result<()> {desktop::worker(config)}
 pub fn adapters() -> Result<()> {
     win::list_adapters()
 }
@@ -65,7 +66,7 @@ pub fn run(config: Config) -> Result<()> {
         if actual.adapter_luid != actual.output_adapter_luid {
             capture_failure = Some("capture requires matching render/output adapter".to_string());
         } else {
-            match desktop::Capture::start(actual.output_adapter_luid.clone(),actual.output.clone(),window.hwnd,window.width,window.height) {
+            match desktop::Capture::start(actual.output_adapter_luid.clone(),actual.output.clone(),window.hwnd,window.width,window.height,&config.out,config.warmup_seconds+config.seconds+20,config.capture_format) {
                 Ok(c)=>capture=Some(c),
                 Err(e)=>{eprintln!("Desktop observation unavailable: {e:#}");capture_failure=Some(format!("{e:#}"));}
             }
@@ -134,8 +135,8 @@ pub fn run(config: Config) -> Result<()> {
             let cursor=if config.cursor_test {window.cursor_sample()}else{None};
             let latch = win::qpc();
             let (marker_code, rgba) = marker(config.color, trigger, frame_id);
-            let overlay_ref=if config.cursor_test || capture.is_some() {
-                overlay.update(frame_id,config.color,cursor.map(|c|(c.0,c.1)),window.width,window.height,capture.is_some());
+            let overlay_ref=if config.cursor_test || capture.is_some() || config.marker_only {
+                overlay.update(frame_id,config.color,cursor.map(|c|(c.0,c.1)),window.width,window.height,capture.is_some()||config.marker_only);
                 Some(&overlay)
             }else{None};
             let t = backend.draw_present(frame_id, rgba, overlay_ref)?;
@@ -182,7 +183,7 @@ pub fn run(config: Config) -> Result<()> {
     if let Some(c)=capture {
         // A short observation tail follows the measured render interval.
         std::thread::sleep(std::time::Duration::from_millis(120));
-        c.finish().save(&config.out)?;
+        c.finish()?;
     } else if let Some(e)=capture_failure {desktop::CaptureData::failed(e).save(&config.out)?;}
     // Flush only after measurement, not one filesystem write per frame.
     persist(

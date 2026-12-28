@@ -49,6 +49,10 @@ pub enum Workload {
     Fill,
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all="kebab-case")]
+pub enum CaptureFormat { #[default] Auto, Bgra8, Rgb10, Fp16 }
+
 #[derive(Args, Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[arg(long, value_enum)]
@@ -102,6 +106,14 @@ pub struct Config {
     #[arg(long)]
     #[serde(default)]
     pub pixel_capture: bool,
+    /// Request desktop duplication format; the actual texture encoding is always logged.
+    #[arg(long, value_enum, default_value="auto")]
+    #[serde(default)]
+    pub capture_format: CaptureFormat,
+    /// Draw ID marker without Desktop Duplication, to isolate rendering from capture.
+    #[arg(long)]
+    #[serde(default)]
+    pub marker_only: bool,
     /// Save only non-overlapping run directory; existing data is not overwritten.
     #[arg(long)]
     pub out: PathBuf,
@@ -132,6 +144,7 @@ impl Config {
             !self.waitable || self.api != Api::Vulkan,
             "waitable is a DXGI-only experiment"
         );
+        anyhow::ensure!(!(self.marker_only && self.pixel_capture),"choose marker-only or pixel-capture");
         anyhow::ensure!(!self.pixel_capture || (self.window == WindowMode::Borderless && self.cap > 0 && self.cap <= 1000),
             "pixel capture requires borderless and a 1..1000 FPS cap; use a separate uncaptured control");
         if let Some(a) = &self.adapter {
