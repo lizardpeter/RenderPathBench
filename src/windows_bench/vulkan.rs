@@ -37,7 +37,10 @@ pub struct Vulkan {
 impl Vulkan {
     pub fn new(c: &Config, w: &Window, a: &Adapter, o: &Output) -> Result<Self> {
         unsafe {
-            let entry = Entry::load().context("Vulkan loader not installed")?;
+            let entry = if let Some(path) = &c.software_vulkan_icd {
+                Entry::load_from(path).context("explicit software Vulkan ICD cannot be loaded")?
+            } else { Entry::load().context("Vulkan loader not installed")? };
+            let software = c.software_vulkan_icd.is_some();
             let api = entry
                 .try_enumerate_instance_version()?
                 .unwrap_or(vk::API_VERSION_1_0);
@@ -87,7 +90,9 @@ impl Vulkan {
                 let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
                 instance.get_physical_device_properties2(p, &mut props);
                 let base = props.properties;
-                if id.device_luid_valid == vk::TRUE && win::vk_luid(&id.device_luid) == a.luid {
+                let matches = if software { base.device_type == vk::PhysicalDeviceType::CPU }
+                    else { id.device_luid_valid == vk::TRUE && win::vk_luid(&id.device_luid) == a.luid };
+                if matches {
                     ensure!(
                         base.api_version >= vk::API_VERSION_1_3,
                         "Matched GPU does not implement Vulkan 1.3"
@@ -97,7 +102,7 @@ impl Vulkan {
                 }
             }
             let (physical, props) = chosen.ok_or_else(|| {
-                anyhow::anyhow!("No Vulkan physical GPU matches DXGI LUID {}", a.luid)
+                if software { anyhow::anyhow!("Explicit ICD exposed no CPU Vulkan device") } else { anyhow::anyhow!("No Vulkan physical GPU matches DXGI LUID {}", a.luid) }
             })?;
             let mut family = None;
             for (i, q) in instance
@@ -288,10 +293,11 @@ impl Vulkan {
             let count = images.len();
             let actual = Actual {
                 backend: Api::Vulkan,
-                adapter: a.name.clone(),
-                adapter_luid: a.luid.clone(),
+                adapter: if software { format!("CPU software ICD: {}", CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy()) } else { a.name.clone() },
+                adapter_luid: if software { "software-vulkan-unmatched".into() } else { a.luid.clone() },
                 driver: format!(
-                    "Vulkan raw driver_version 0x{:08x}; API {}.{}.{}",
+                    "{}Vulkan raw driver_version 0x{:08x}; API {}.{}.{}",
+                    if software { "SOFTWARE CPU Win32 smoke only; " } else { "" },
                     props.driver_version,
                     vk::api_version_major(props.api_version),
                     vk::api_version_minor(props.api_version),

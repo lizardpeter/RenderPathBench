@@ -37,10 +37,38 @@ foreach($api in @('dx12','vulkan','vulkan-dxgi-copy')){
   $hdrOk=Invoke-Probe -Name "$api-hdr" -Arguments @('run','--api',$api,'--color','hdr10','--present','immediate','--cap','60','--seconds','3','--warmup-seconds','1','--cursor-test','--pixel-capture','--out',$hdr)
   if($hdrOk) { $null=Invoke-Probe -Name "$api-hdr-analyze" -Arguments @('analyze','--run',$hdr) }
 }
-if ($valid['dx12'] -and $valid['vulkan']) {
+# The image includes Chromium browsers. Their vendor-supplied CPU ICD can
+# exercise Win32 Vulkan WSI without claiming a physical GPU or matching a LUID.
+if (!$valid['vulkan']) {
+  $browserRoots=@("$env:ProgramFiles\Google\Chrome\Application", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application", "$env:ProgramFiles\Microsoft\Edge\Application")
+  $icds=@($browserRoots | Where-Object {Test-Path $_} | ForEach-Object {Get-ChildItem -Path $_ -Filter 'vk_swiftshader.dll' -Recurse -File -ErrorAction SilentlyContinue})
+  foreach($icd in ($icds | Select-Object -First 2)){
+    $name="software-vulkan-$($icd.Directory.Name)"
+    Write-Host ("Trying bundled software ICD " + $icd.FullName + " SHA256=" + (Get-FileHash $icd.FullName -Algorithm SHA256).Hash)
+    $pathArg='"' + $icd.FullName + '"'
+    $ok=Invoke-Probe -Name $name -Arguments @('run','--api','vulkan','--software-vulkan-icd',$pathArg,'--color','sdr','--present','fifo','--window','windowed','--width','640','--height','360','--cap','30','--seconds','3','--warmup-seconds','1','--cursor-test','--marker-only','--out',"hosted-probe/$name")
+    if($ok){$null=Invoke-Probe -Name "$name-analyze" -Arguments @('analyze','--run',"hosted-probe/$name");break}
+  }
+  if(!$icds.Count){Write-Host 'No browser-bundled SwiftShader ICD found.'}
+}
+if ($valid['dx12']) {
+  $captureOk=Invoke-Probe -Name 'dx12-sdr-desktop' -Arguments @('run','--api','dx12','--color','sdr','--present','immediate','--cap','60','--seconds','5','--warmup-seconds','3','--cursor-test','--pixel-capture','--capture-format','bgra8','--out','hosted-probe/dx12-sdr-desktop')
+  if($captureOk){$null=Invoke-Probe -Name 'dx12-sdr-desktop-analyze' -Arguments @('analyze','--run','hosted-probe/dx12-sdr-desktop')}
+}
+if ($valid['dx12']) {
   $pm=Join-Path (Get-Location) 'presentmon-ci.exe'
   Invoke-WebRequest -Uri 'https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-2.6.1-x64.exe' -OutFile $pm
   if((Get-FileHash $pm -Algorithm SHA256).Hash.ToLower() -ne '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a'){throw 'PresentMon hash mismatch'}
-  $null=Invoke-Probe -Name 'etw-sdr' -Arguments @('matrix','--out','hosted-probe/etw-sdr','--color','sdr','--present','immediate','--cap','60','--seconds','3','--warmup-seconds','5','--repeats','1','--presentmon','presentmon-ci.exe','--allow-capture-failure') -TimeoutSeconds 120
+  # Run ETW for native DX12 alone, even when the VM has no native Vulkan ICD.
+  $pmArgs=@('--process_name','renderpathbench.exe','--v1_metrics','--qpc_time','--timed','15','--terminate_after_timed','--track_etw_status','--session_name',"RenderPathBench-CI-$PID",'--output_file','hosted-probe/dx12-etw.csv')
+  $collector=Start-Process -FilePath $pm -ArgumentList $pmArgs -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $root 'etw-stdout.txt') -RedirectStandardError (Join-Path $root 'etw-stderr.txt')
+  Start-Sleep -Seconds 1
+  $ok=Invoke-Probe -Name 'dx12-etw-render' -Arguments @('run','--api','dx12','--color','sdr','--present','immediate','--cap','60','--seconds','5','--warmup-seconds','3','--out','hosted-probe/dx12-etw')
+  if(!$collector.WaitForExit(25000)){$collector.Kill($true);$collector.WaitForExit();Write-Host 'ETW collector timed out'}
+  Write-Host "ETW collector exit=$($collector.ExitCode)"
+  Get-Content (Join-Path $root 'etw-stderr.txt') -Tail 20 | ForEach-Object {Write-Host $_}
+  if($ok -and $collector.ExitCode -eq 0 -and (Test-Path 'hosted-probe/dx12-etw.csv')){
+    $null=Invoke-Probe -Name 'dx12-etw-analysis' -Arguments @('analyze','--run','hosted-probe/dx12-etw','--presentmon','hosted-probe/dx12-etw.csv')
+  }
 }
 Write-Host 'The capability probe reports unsupported operations explicitly; virtual or software devices cannot establish physical presentation performance.'

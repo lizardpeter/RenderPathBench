@@ -352,6 +352,7 @@ pub fn run(m: Matrix) -> Result<()> {
                 draw_calls: m.draw_calls,
                 seed: m.seed.wrapping_add(pair as u64),
                 adapter: m.adapter.clone(),
+                software_vulkan_icd: None,
                 driver_present_label: m.driver_present_label.clone(),
                 strict_buffers: !m.allow_different_buffers,
                 waitable: m.dx12_waitable && api == Api::Dx12,

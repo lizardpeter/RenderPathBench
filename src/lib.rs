@@ -89,6 +89,10 @@ pub struct Config {
     /// DXGI adapter LUID as 16 lowercase hexadecimal digits (see --list-adapters).
     #[arg(long)]
     pub adapter: Option<String>,
+    /// Explicit CPU Vulkan ICD DLL for SDR Win32 runtime smoke tests only; not a GPU benchmark.
+    #[arg(long)]
+    #[serde(default)]
+    pub software_vulkan_icd: Option<PathBuf>,
     /// User-supplied record of a driver presentation setting; never inferred or changed.
     #[arg(long, default_value = "unrecorded")]
     pub driver_present_label: String,
@@ -147,6 +151,7 @@ impl Config {
         anyhow::ensure!(!(self.marker_only && self.pixel_capture),"choose marker-only or pixel-capture");
         anyhow::ensure!(!self.pixel_capture || (self.window == WindowMode::Borderless && self.cap > 0 && self.cap <= 1000),
             "pixel capture requires borderless and a 1..1000 FPS cap; use a separate uncaptured control");
+        anyhow::ensure!(self.software_vulkan_icd.is_none() || (self.api == Api::Vulkan && self.color == Color::Sdr), "software ICD is limited to native Vulkan SDR smoke tests");
         if let Some(a) = &self.adapter {
             anyhow::ensure!(
                 a.len() == 16 && a.bytes().all(|b| b.is_ascii_hexdigit()),

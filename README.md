@@ -110,3 +110,7 @@ The analyzer associates an ETW row to an app present only when one row falls ins
 - [Khronos Vulkan WSI](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html)
 - [PresentMon console metrics](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md)
 - [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)
+
+## Hosted Windows runtime diagnostics
+
+Public Windows CI runs a real native SDR DX12 smoke on the virtual display. When the standard runner lacks a native Vulkan driver, its browser-bundled SwiftShader DLL can be supplied explicitly with `run --api vulkan --color sdr --software-vulkan-icd <path-to-vk_swiftshader.dll>`. This accepts only a CPU device, marks its adapter as unmatched software, and never changes normal hardware LUID matching or native comparisons. CI also attempts independent SDR desktop capture and DX12 ETW; virtual/software results are functional smoke tests, not physical GPU or HDR latency data.
